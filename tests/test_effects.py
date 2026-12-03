@@ -409,6 +409,29 @@ class EffectTests(unittest.TestCase):
         rms_plain = sum(value * value for value in without_slide) / len(without_slide)
         self.assertGreater(rms_slide, rms_plain)
 
+    def test_fine_volume_slide_uses_parameter_nibble(self) -> None:
+        # PT2's EAx/EBx add or subtract the low nibble once on tick 0. Compare
+        # against Cxx at the resulting volume so the amount is checked, not just
+        # the slide direction.
+        for fine_param, expected_volume in ((0xAF, 0x2F), (0xB2, 0x1E)):
+            with self.subTest(param=f"{fine_param:02X}"):
+                rows = empty_rows(2)
+                rows[0][0] = NOTE
+                rows[1][0] = Cell(effect=0x0E, param=fine_param)
+                expected_rows = empty_rows(2)
+                expected_rows[0][0] = NOTE
+                expected_rows[1][0] = Cell(effect=0x0C, param=expected_volume)
+
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    _, actual = render_frames(
+                        make_song(rows, volume=32), Path(temp_dir) / "fine.wav"
+                    )
+                    _, expected = render_frames(
+                        make_song(expected_rows, volume=32), Path(temp_dir) / "cxx.wav"
+                    )
+
+                self.assertEqual(actual, expected)
+
     def test_ec_note_cut_silences_channel(self) -> None:
         rows = empty_rows(2)
         rows[0][0] = NOTE

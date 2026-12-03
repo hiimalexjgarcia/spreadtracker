@@ -48,6 +48,8 @@ coverage. Treat them as intentional unless there is clear new evidence:
   `4xy` speed/depth remain in memory. `6xy` only applies the volume slide.
 - `4xx`/`7xx` phase-hold bits (`E4x`/`E7x`) must not reset LFO phase. `E9x`
   retriggers sample position but preserves LFO phase.
+- `EAx`/`EBx` add or subtract the low nibble `x` once on tick 0; they are not
+  fixed one-unit slides and `EA0`/`EB0` are no-ops.
 - `EDx` loads note data and the new loop pointer at tick 0; the old current
   block keeps playing until the DMA retrigger on tick x. `ED0` never
   retriggers.

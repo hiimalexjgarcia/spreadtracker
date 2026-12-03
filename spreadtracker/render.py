@@ -567,10 +567,10 @@ def render_song(
                 elif up == 0x09:  # E9x - retrigger sample
                     # PT2's doRetrg restarts the sample without resetting LFOs.
                     voice.position = 0.0
-                elif up == 0x0A:  # EAx - fine volume slide up
-                    voice.volume = min(1.0, voice.volume + 1.0 / 64.0)
-                elif up == 0x0B:  # EBx - fine volume slide down
-                    voice.volume = max(0.0, voice.volume - 1.0 / 64.0)
+                elif up == 0x0A:  # EAx - fine volume slide up by x on tick 0
+                    voice.volume = min(1.0, voice.volume + down / 64.0)
+                elif up == 0x0B:  # EBx - fine volume slide down by x on tick 0
+                    voice.volume = max(0.0, voice.volume - down / 64.0)
                 elif up == 0x0C:  # ECx - note cut after x ticks
                     voice.cut_tick = down
 

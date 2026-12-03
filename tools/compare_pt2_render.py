@@ -35,7 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from spreadtracker.model import RenderSettings, parse_mod
+from spreadtracker.model import RenderSettings, format_cell, parse_mod
 from spreadtracker.render import render_song
 
 REFERENCE_DIR = REPO_ROOT / "tests" / "fixtures" / "pt2"
@@ -92,6 +92,18 @@ class Anchor:
 
 
 @dataclass
+class RowDiagnostic:
+    order_index: int
+    pattern: int
+    row: int
+    start_frame: int
+    end_frame: int
+    lag: int
+    correlation: float
+    cells: list[str]
+
+
+@dataclass
 class FixtureResult:
     name: str
     frames: int
@@ -104,6 +116,7 @@ class FixtureResult:
     drift_ppm: float
     pt2_wav: str
     spreadtracker_wav: str
+    worst_rows: list[RowDiagnostic]
 
 
 def load_manifest(reference_dir: Path) -> dict:
@@ -465,8 +478,9 @@ def compare_fixture(
     row_correlations: list[float] = []
     row_weights: list[int] = []
     refined_lags: list[int] = []
+    diagnostics: list[RowDiagnostic] = []
 
-    for index, (_, _, _, start) in enumerate(row_log):
+    for index, (order_index, pattern_index, row_index, start) in enumerate(row_log):
         end = row_log[index + 1][3] if index + 1 < len(row_log) else len(rendered)
         length = end - start
         if length < args.min_row_frames:
@@ -491,6 +505,23 @@ def compare_fixture(
         row_weights.append(length)
         refined_lags.append(best_lag_value)
 
+        row_cells = mod.patterns[pattern_index][row_index]
+        diagnostics.append(
+            RowDiagnostic(
+                order_index=order_index,
+                pattern=pattern_index,
+                row=row_index,
+                start_frame=start,
+                end_frame=end,
+                lag=best_lag_value,
+                correlation=best_correlation,
+                cells=[format_cell(cell) for cell in row_cells],
+            )
+        )
+
+    diagnostics.sort(key=lambda row: row.correlation)
+    worst_rows = diagnostics[: args.worst_rows]
+
     if not row_correlations:
         raise RuntimeError(f"{module.name}: no comparable rows found")
 
@@ -510,6 +541,7 @@ def compare_fixture(
         drift_ppm=slope * 1_000_000.0,
         pt2_wav=str(pt2_path),
         spreadtracker_wav=str(ours_path),
+        worst_rows=worst_rows,
     )
 
 
@@ -552,6 +584,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh-pt2",
         action="store_true",
         help="Re-render and overwrite the committed pt2 reference WAVs",
+    )
+    parser.add_argument(
+        "--worst-rows",
+        type=int,
+        default=0,
+        help="Show the N lowest-correlating rows for each fixture",
     )
     parser.add_argument("--json", type=Path, help="Also write results as JSON")
     return parser
@@ -618,6 +656,15 @@ def main(argv: list[str] | None = None) -> int:
             f"{result.lag_min:4d}..{result.lag_max:<5d} "
             f"{result.drift_ppm:10.3f}"
         )
+        if args.worst_rows > 0 and result.worst_rows:
+            for row in result.worst_rows:
+                cells = " | ".join(row.cells)
+                print(
+                    "  worst "
+                    f"ord={row.order_index:02d} pat={row.pattern:02d} row={row.row:02d} "
+                    f"corr={row.correlation:8.5f} lag={row.lag:4d} "
+                    f"frames={row.start_frame}-{row.end_frame} {cells}"
+                )
 
     if args.json is not None:
         args.json.parent.mkdir(parents=True, exist_ok=True)

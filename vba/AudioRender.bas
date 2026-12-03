@@ -630,10 +630,10 @@ Private Sub ProcessRow()
                 Case &H9  ' E9x - retrigger sample
                     ' PT2's doRetrg restarts the sample without resetting LFOs.
                     vPos(ch) = 0#
-                Case &HA  ' EAx - fine volume slide up
-                    vVol(ch) = CSng(Clamp01(CDbl(vVol(ch)) + 1# / 64#))
-                Case &HB  ' EBx - fine volume slide down
-                    vVol(ch) = CSng(Clamp01(CDbl(vVol(ch)) - 1# / 64#))
+                Case &HA  ' EAx - fine volume slide up by x on tick 0
+                    vVol(ch) = CSng(Clamp01(CDbl(vVol(ch)) + CDbl(lo) / 64#))
+                Case &HB  ' EBx - fine volume slide down by x on tick 0
+                    vVol(ch) = CSng(Clamp01(CDbl(vVol(ch)) - CDbl(lo) / 64#))
                 Case &HC  ' ECx - note cut after x ticks
                     vCutTick(ch) = lo
             End Select
