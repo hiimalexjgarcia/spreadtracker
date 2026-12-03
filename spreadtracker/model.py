@@ -7,11 +7,13 @@ container consumed by the renderer.
 
 from __future__ import annotations
 
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 
 PROJECT_NAME = "Spreadtracker"
 DEFAULT_WAV = "spreadtracker.wav"
+DEFAULT_MOD = "spreadtracker.mod"
 
 PATTERN_ROWS = 64
 CHANNEL_COUNT = 4
@@ -41,6 +43,64 @@ NOTE_TO_PERIOD = dict(zip(NOTE_NAMES, PERIODS))
 
 EFFECT_CHARS = "0123456789ABCDEF"
 SIGNATURES = {"M.K.", "M!K!", "4CHN", "FLT4"}
+MAX_MOD_SAMPLE_BYTES = 0xFFFF * 2
+
+EFFECT_INFO: tuple[tuple[str, str, str, str], ...] = (
+    ("0", "Arpeggio", "Fast three-note arpeggio: 0XY plays note, note+X, note+Y semitones.", "Rendered"),
+    ("1", "Portamento up", "Slide sample playback rate upward.", "Rendered"),
+    ("2", "Portamento down", "Slide sample playback rate downward.", "Rendered"),
+    ("3", "Tone portamento", "Slide toward the new note period.", "Rendered"),
+    ("4", "Vibrato", "Period modulation with speed/depth parameters.", "Rendered"),
+    ("5", "Volume slide + portamento", "Combines effects A and 3.", "Rendered"),
+    ("6", "Volume slide + vibrato", "Combines effects A and 4.", "Rendered"),
+    ("7", "Tremolo", "Volume modulation.", "Rendered"),
+    ("8", "Set panning", "Protracker-specific pan command (inaudible in mono).", "Parsed only"),
+    ("9", "Sample offset", "Start sample at offset XX00 bytes.", "Rendered"),
+    ("A", "Volume slide", "Up/down volume slide: X=up, Y=down.", "Rendered"),
+    ("B", "Pattern jump", "Jump to pattern XX at the end of the current pattern.", "Rendered"),
+    ("C", "Set volume", "Set channel volume to XX (0-64).", "Rendered"),
+    ("D", "Pattern break", "Break to row XX of the next pattern.", "Rendered"),
+    ("E", "Extended", "Subcommands E0-EF; see rows below.", "Partial"),
+    ("F", "Set speed / tempo", "F01-F1F set speed; F20-FF set BPM.", "Rendered"),
+)
+
+EFFECT_SUB_INFO: tuple[tuple[str, str, str, str], ...] = (
+    ("E0", "Filter on/off", "Amiga hardware filter control.", "Parsed only"),
+    ("E1", "Fine portamento up", "Small upward pitch slide.", "Rendered"),
+    ("E2", "Fine portamento down", "Small downward pitch slide.", "Rendered"),
+    ("E3", "Glissando", "Force portamento to chromatic steps.", "Parsed only"),
+    ("E4", "Set vibrato waveform", "0=sine, 1=ramp down, 2=square, 3=random.", "Rendered"),
+    ("E5", "Set finetune", "Override sample finetune.", "Rendered"),
+    ("E6", "Pattern loop", "Loop a pattern section.", "Parsed only"),
+    ("E7", "Set tremolo waveform", "Waveform select for tremolo.", "Rendered"),
+    ("E8", "Set panning", "Set channel pan position.", "Parsed only"),
+    ("E9", "Retrigger note", "Retrigger the current sample.", "Rendered"),
+    ("EA", "Fine volume slide up", "Small volume increase.", "Rendered"),
+    ("EB", "Fine volume slide down", "Small volume decrease.", "Rendered"),
+    ("EC", "Note cut", "Cut the note after X ticks.", "Rendered"),
+    ("ED", "Note delay", "Delay the note by X ticks.", "Rendered"),
+    ("EE", "Pattern delay", "Repeat the row X times.", "Rendered"),
+    ("EF", "Invert loop", "Amiga sample loop inversion.", "Parsed only"),
+)
+
+EFFECT_FILL_COLORS: dict[int, str] = {
+    0x0: "DDEBF7",
+    0x1: "E4DFEC",
+    0x2: "E4DFEC",
+    0x3: "E4DFEC",
+    0x4: "E4DFEC",
+    0x5: "FCE4D6",
+    0x6: "FCE4D6",
+    0x7: "FCE4D6",
+    0x8: "E2EFDA",
+    0x9: "F2F2F2",
+    0xA: "FCE4D6",
+    0xB: "FFC7CE",
+    0xC: "E2EFDA",
+    0xD: "FFC7CE",
+    0xE: "FFF2CC",
+    0xF: "E2EFDA",
+}
 
 
 @dataclass(frozen=True)
@@ -261,3 +321,182 @@ def parse_cell(text: object) -> Cell:
         param = int(code[1:3], 16)
 
     return Cell(period, sample, effect, param)
+
+
+def _normalize_sample_slot(
+    data: bytes, repeat_start: int, repeat_length: int
+) -> tuple[bytes, int, int]:
+    """Clamp sample PCM to classic MOD word bounds and valid loop pointers."""
+    if len(data) > MAX_MOD_SAMPLE_BYTES:
+        data = data[:MAX_MOD_SAMPLE_BYTES]
+    if len(data) % 2 == 1:
+        data = data + b"\x00"
+    length = len(data)
+    if length == 0:
+        return b"", 0, 2
+    if repeat_length > 2:
+        start = max(0, min(repeat_start & ~1, max(0, length - 2)))
+        rep_len = max(2, min((repeat_length + 1) & ~1, length - start))
+        return data, start, rep_len
+    return data, 0, 2
+
+
+def _normalize_patterns(
+    patterns: list[list[list[Cell]]], pattern_count: int
+) -> list[list[list[Cell]]]:
+    """Pad or normalize pattern grids to ``pattern_count`` x 64 x 4."""
+    normalized: list[list[list[Cell]]] = []
+    for p_idx in range(pattern_count):
+        src_pat = patterns[p_idx] if p_idx < len(patterns) else []
+        rows: list[list[Cell]] = []
+        for r_idx in range(PATTERN_ROWS):
+            src_row = src_pat[r_idx] if r_idx < len(src_pat) else []
+            rows.append(
+                [src_row[c] if c < len(src_row) else Cell() for c in range(CHANNEL_COUNT)]
+            )
+        normalized.append(rows)
+    return normalized
+
+
+def song_to_module(
+    song: Song,
+    *,
+    signature: str | None = None,
+    restart: int = 127,
+) -> Module:
+    """Convert a renderer-ready ``Song`` back into a classic 4-channel ``Module``."""
+    if not song.order:
+        raise ValueError("Cannot convert a song with an empty order list to MOD")
+
+    song_length = min(len(song.order), 128)
+    order = [max(0, min(int(pos), 127)) for pos in song.order[:song_length]]
+    order.extend([0] * (128 - len(order)))
+
+    pattern_count = max(len(song.patterns), max(order[:song_length], default=0) + 1, 1)
+    patterns = _normalize_patterns(song.patterns, pattern_count)
+
+    sample_offset = 1084 + pattern_count * 1024
+    samples: list[Sample] = []
+    for slot in range(1, 32):
+        inst = song.instruments.get(slot)
+        raw_data = song.sample_data.get(slot, b"")
+        rep_start = inst.repeat_start if inst is not None else 0
+        rep_len = inst.repeat_length if inst is not None else 2
+        data, norm_start, norm_rep_len = _normalize_sample_slot(raw_data, rep_start, rep_len)
+        length = len(data)
+        samples.append(
+            Sample(
+                index=slot,
+                name=inst.name if inst is not None else "",
+                length=length,
+                finetune=(inst.finetune & 0x0F) if inst is not None else 0,
+                volume=max(0, min(64, inst.volume)) if inst is not None else 0,
+                repeat_start=norm_start,
+                repeat_length=norm_rep_len,
+                data=data,
+                offset=sample_offset,
+            )
+        )
+        sample_offset += length
+
+    if pattern_count > 64:
+        chosen_sig = "M!K!"
+    elif signature in SIGNATURES:
+        chosen_sig = signature
+    else:
+        chosen_sig = "M.K."
+
+    return Module(
+        title=song.title or "untitled",
+        signature=chosen_sig,
+        song_length=song_length,
+        restart=max(0, min(255, int(restart))),
+        order=order,
+        samples=samples,
+        patterns=patterns,
+    )
+
+
+def serialize_mod(module: Module) -> bytes:
+    """Serialize a ``Module`` into classic 4-channel Protracker `.mod` bytes."""
+    out = bytearray()
+    title_bytes = (module.title or "").encode("latin-1", errors="replace")[:20]
+    out.extend(title_bytes.ljust(20, b"\x00"))
+
+    by_index = {sample.index: sample for sample in module.samples}
+    sample_pcm: list[bytes] = []
+    for slot in range(1, 32):
+        sample = by_index.get(slot)
+        if sample is None:
+            name_text, finetune, volume, raw_data, rep_start, rep_len = "", 0, 0, b"", 0, 2
+        else:
+            name_text = sample.name
+            finetune = sample.finetune & 0x0F
+            volume = max(0, min(64, sample.volume))
+            raw_data = sample.data
+            rep_start = sample.repeat_start
+            rep_len = sample.repeat_length
+
+        data, norm_start, norm_rep_len = _normalize_sample_slot(raw_data, rep_start, rep_len)
+        name_bytes = name_text.encode("latin-1", errors="replace")[:22].ljust(22, b"\x00")
+        out.extend(name_bytes)
+        out.extend(
+            struct.pack(
+                ">HBBHH",
+                len(data) // 2,
+                finetune,
+                volume,
+                norm_start // 2,
+                max(1, norm_rep_len // 2),
+            )
+        )
+        sample_pcm.append(data)
+
+    song_length = max(1, min(int(module.song_length), 128))
+    restart = max(0, min(int(module.restart), 255))
+    order_bytes = bytes(
+        max(0, min(int(module.order[i]) if i < len(module.order) else 0, 127))
+        for i in range(128)
+    )
+    pattern_count = max(len(module.patterns), max(order_bytes[:song_length], default=0) + 1, 1)
+    if pattern_count > 64:
+        sig_str = "M!K!"
+    elif module.signature in SIGNATURES:
+        sig_str = module.signature
+    else:
+        sig_str = "M.K."
+
+    out.append(song_length)
+    out.append(restart)
+    out.extend(order_bytes)
+    out.extend(sig_str.encode("ascii"))
+
+    for pattern in _normalize_patterns(module.patterns, pattern_count):
+        for row in pattern:
+            for cell in row:
+                period = cell.period & 0x0FFF
+                sample_no = cell.sample & 0x3F
+                effect = cell.effect & 0x0F
+                param = cell.param & 0xFF
+                a = (sample_no & 0xF0) | ((period >> 8) & 0x0F)
+                b = period & 0xFF
+                cc = ((sample_no & 0x0F) << 4) | effect
+                out.extend((a, b, cc, param))
+
+    for data in sample_pcm:
+        out.extend(data)
+
+    return bytes(out)
+
+
+def write_mod(module_or_song: Module | Song, out_path: Path | str) -> Path:
+    """Write a ``Module`` or ``Song`` to ``out_path`` as a `.mod` file."""
+    module = (
+        module_or_song
+        if isinstance(module_or_song, Module)
+        else song_to_module(module_or_song)
+    )
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(serialize_mod(module))
+    return target

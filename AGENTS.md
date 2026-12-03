@@ -9,9 +9,9 @@ Spreadtracker is a spreadsheet-fronted ProTracker-style MOD player. A classic
 Excel reads it through VBA and LibreOffice Calc reads it through Python UNO.
 Both frontends must stay compatible with the same workbook structure.
 
-The workbook in `workbook/` is a generated artifact. Do not hand-edit it or
-patch it with a script. Change the generator or the model, regenerate it, and
-verify it.
+The workbooks in `workbook/` are generated artifacts. Do not hand-edit them or
+patch them with a script. Change the generator or the model, regenerate both
+`.xlsx` and `.ods`, and verify them.
 
 ## Behavioral priorities
 
@@ -26,8 +26,9 @@ verify it.
    tests for both the shared renderer and the effects in question.
 3. **The worksheet layout is an interface.** Coordinates, named ranges, cell
    text, and base64 sample encoding are shared by `tools/build_workbook.py`,
-   `spreadtracker/calc.py`, `tests/fake_uno.py`, and `vba/TrackerCore.bas`.
-   Change all consumers together and rebuild/verify the workbook.
+   `spreadtracker/ods.py`, `spreadtracker/calc.py`, `tests/fake_uno.py`, and
+   `vba/TrackerCore.bas`. Change all consumers together and rebuild/verify
+   both workbooks.
 4. **Reference fixtures are evidence.** The mono WAVs in
    `tests/fixtures/pt2/` are committed pt2-clone renders. Do not edit them
    manually or refresh them just to make a failing comparison pass. Refresh
@@ -75,20 +76,23 @@ coverage. Treat them as intentional unless there is clear new evidence:
 
 ```text
 spreadtracker/
-  model.py    # MOD parser, period tables, Song data model, cell format
+  model.py    # MOD parser, serializer, period tables, Song data model, cell format
   render.py   # shared Python WAV renderer
-  calc.py     # Calc/UNO worksheet reader and macro logic
+  calc.py     # Calc/UNO worksheet reader, macro render/export logic
+  ods.py      # pure-stdlib .ods generator and reader
   audio.py    # optional cross-platform playback
 calc/Spreadtracker.py        # Calc macro entry points
 vba/TrackerCore.bas          # Excel worksheet and sample parsing
 vba/AudioRender.bas          # Excel renderer and playback
-tools/build_workbook.py      # .xlsx generator and effect documentation
-tools/verify_workbook.py     # generated-workbook checks
+tools/build_workbook.py      # .xlsx/.ods generator
+tools/export_mod.py          # .xlsx/.ods -> .mod CLI exporter
+tools/verify_workbook.py     # generated-workbook checks (.xlsx and .ods)
 tools/verify_calc_live.py    # optional headless Calc/UNO macro check
 tools/compare_pt2_render.py  # pt2-clone reference comparison/refresh
 tests/fixtures/*.mod         # source modules
 tests/fixtures/pt2/          # committed mono pt2 reference WAVs + manifest
-workbook/spreadtracker.xlsx  # generated workbook
+workbook/spreadtracker.xlsx  # generated Excel workbook
+workbook/spreadtracker.ods   # generated Calc workbook with embedded macros
 ```
 
 ## Development commands
@@ -104,7 +108,7 @@ python -m unittest discover -s tests -q
 git diff --check
 ```
 
-To rebuild and verify the workbook after parser, layout, or effects-table
+To rebuild and verify the workbooks after parser, layout, or effects-table
 changes:
 
 ```bash
@@ -112,11 +116,19 @@ python tools/build_workbook.py \
   --mod tests/fixtures/space_debris.mod \
   --out workbook/spreadtracker.xlsx
 
+python tools/build_workbook.py \
+  --mod tests/fixtures/space_debris.mod \
+  --out workbook/spreadtracker.ods
+
 python tools/verify_workbook.py \
   --mod tests/fixtures/space_debris.mod \
   --workbook workbook/spreadtracker.xlsx
 
-python -m unittest tests.test_calc_render tests.test_effects
+python tools/verify_workbook.py \
+  --mod tests/fixtures/space_debris.mod \
+  --workbook workbook/spreadtracker.ods
+
+python -m unittest tests.test_calc_render tests.test_ods_and_export tests.test_effects
 ```
 
 For a pt2 comparison, use the committed references by default:
@@ -151,12 +163,12 @@ python3 tools/verify_calc_live.py
 
 ## Change checklist
 
-- **MOD parser or model:** update model tests; rebuild and verify the workbook.
+- **MOD parser or model:** update model tests; rebuild and verify the workbooks.
 - **Effects or mixer:** add synthetic effect tests; mirror Python/VBA; run the
   pt2 comparison; update `README.md` and the `EFFECT_INFO` tables in
-  `tools/build_workbook.py` if rendered status changed.
-- **Workbook layout:** update generator, Calc reader, fake UNO fixture, VBA
-  reader, tests, and the regenerated `.xlsx` together.
+  `spreadtracker/model.py` if rendered status changed.
+- **Workbook layout:** update generators, `.ods` reader, Calc reader, fake UNO
+  fixture, VBA reader, tests, and the regenerated `.xlsx`/`.ods` together.
 - **New MOD fixture:** add its pt2 reference WAV and manifest entry, then run
   the full comparison.
 - **Renderer constants or borrowed tables:** keep Python and VBA values equal

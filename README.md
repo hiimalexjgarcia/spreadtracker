@@ -9,10 +9,12 @@ WAV, and play it.
 
 ## Current prototype
 
-- [workbook/spreadtracker.xlsx](workbook/spreadtracker.xlsx) — generated workbook (opens in Excel or Calc)
-- [spreadtracker/model.py](spreadtracker/model.py) — shared MOD parser and data model
+- [workbook/spreadtracker.xlsx](workbook/spreadtracker.xlsx) — generated Excel workbook
+- [workbook/spreadtracker.ods](workbook/spreadtracker.ods) — generated LibreOffice Calc workbook with embedded Python macros
+- [spreadtracker/model.py](spreadtracker/model.py) — shared MOD parser, serializer, and data model
 - [spreadtracker/render.py](spreadtracker/render.py) — shared 4-channel WAV renderer
-- [spreadtracker/calc.py](spreadtracker/calc.py) — Calc/UNO worksheet reader and macro logic
+- [spreadtracker/calc.py](spreadtracker/calc.py) — Calc/UNO worksheet reader, WAV render, and `.mod` export logic
+- [spreadtracker/ods.py](spreadtracker/ods.py) — pure-stdlib OpenDocument `.ods` builder and reader
 - [spreadtracker/audio.py](spreadtracker/audio.py) — optional cross-platform playback
 - [calc/Spreadtracker.py](calc/Spreadtracker.py) — Calc Python macro entry points
 - [vba/TrackerCore.bas](vba/TrackerCore.bas) — Excel worksheet parsing, cell decoding, base64 sample decoding
@@ -22,11 +24,13 @@ WAV, and play it.
 - [tests/fixtures/musiklinjen.mod](tests/fixtures/musiklinjen.mod) — sample-only-cell and volume-slide fixture
 - [tests/fixtures/gslinger.mod](tests/fixtures/gslinger.mod) — finetune, note-selection, and dense-effect fixture
 - [tests/test_calc_render.py](tests/test_calc_render.py) — headless Calc-path verification
+- [tests/test_ods_and_export.py](tests/test_ods_and_export.py) — `.ods` parity, embedded macro layout, and `.mod` export round-trip checks
 - [tests/test_effects.py](tests/test_effects.py) — synthetic checks for tick-driven effects
 - [tests/test_model.py](tests/test_model.py) — MOD parser edge cases
-- [tools/build_workbook.py](tools/build_workbook.py) — workbook generator
+- [tools/build_workbook.py](tools/build_workbook.py) — `.xlsx` and `.ods` workbook generator
+- [tools/export_mod.py](tools/export_mod.py) — export `.xlsx` or `.ods` workbooks back to `.mod`
 - [tools/verify_workbook.py](tools/verify_workbook.py) — generated-workbook checks
-- [tools/verify_calc_live.py](tools/verify_calc_live.py) — live headless Calc/UNO macro test
+- [tools/verify_calc_live.py](tools/verify_calc_live.py) — live headless Calc/UNO macro test (`.xlsx` user profile + `.ods` embedded macros)
 
 The workbook is `.xlsx` by design: VBA cannot be embedded by the generator. To
 play audio, import the two `.bas` files into the VBA editor and save the result
@@ -99,6 +103,14 @@ sheet in either application.
 
 Calc uses the Python renderer, so the VBA files are not needed.
 
+#### Option A: Native `.ods` with embedded macros (recommended)
+
+1. Open [workbook/spreadtracker.ods](workbook/spreadtracker.ods) in LibreOffice Calc with document macros enabled.
+2. Choose `Tools > Macros > Run Macro...`, expand `spreadtracker.ods > Spreadtracker`, and run `RenderWav`, `RenderAndPlay`, `StopPlayback`, or `ExportMod`.
+3. `ExportMod` writes a 4-channel `.mod` file beside the workbook (never overwriting `Song!B11`), and status is written to `StartHere!D3`.
+
+#### Option B: `.xlsx` with user-installed scripts
+
 1. Copy [calc/Spreadtracker.py](calc/Spreadtracker.py) **and** the entire
    [spreadtracker/](spreadtracker/) package into your LibreOffice Python scripts
    directory:
@@ -111,16 +123,24 @@ Calc uses the Python renderer, so the VBA files are not needed.
    `afplay`, `ffplay`, or Windows Media Player.
 3. Quit and restart LibreOffice after copying or updating the macro; the macro
    list is cached.
-4. Open `workbook/spreadtracker.xlsx` in Calc and choose
+4. Open [workbook/spreadtracker.xlsx](workbook/spreadtracker.xlsx) in Calc and choose
    `Tools > Macros > Run Macro...`, then expand
    `My Macros > Spreadtracker > Spreadtracker.py` and select `RenderWav`,
-   `RenderAndPlay`, or `StopPlayback`.
-5. `RenderWav` renders without playing, and `StopPlayback` stops the last
-   playback. Status is written to `StartHere!D3`.
+   `RenderAndPlay`, `StopPlayback`, or `ExportMod`.
+
+### Exporting `.mod` from the command line
+
+To convert any edited `.xlsx` or `.ods` workbook back into a classic 4-channel `.mod` file:
+
+```bash
+python tools/export_mod.py \
+  --workbook workbook/spreadtracker.ods \
+  --out my_track.mod
+```
 
 > Some Linux distributions require the LibreOffice Python script provider
-> package before Python macros appear. Calc can open the existing `.xlsx`
-> directly; a native `.ods` generator is not included yet.
+> package before Python macros appear. Building `.ods` workbooks and exporting
+> `.ods` to `.mod` require only the Python standard library.
 
 ## Rebuilding
 
@@ -133,11 +153,19 @@ python tools/build_workbook.py \
   --mod tests/fixtures/space_debris.mod \
   --out workbook/spreadtracker.xlsx
 
+python tools/build_workbook.py \
+  --mod tests/fixtures/space_debris.mod \
+  --out workbook/spreadtracker.ods
+
 python tools/verify_workbook.py \
   --mod tests/fixtures/space_debris.mod \
   --workbook workbook/spreadtracker.xlsx
 
-python -m unittest tests.test_calc_render tests.test_effects
+python tools/verify_workbook.py \
+  --mod tests/fixtures/space_debris.mod \
+  --workbook workbook/spreadtracker.ods
+
+python -m unittest discover -s tests -q
 ```
 
 To verify the real Calc macro path, with LibreOffice and `python3-uno`
@@ -147,9 +175,10 @@ installed, use your system Python rather than the virtual environment:
 python3 tools/verify_calc_live.py
 ```
 
-It starts a private headless LibreOffice instance, installs the macro into a
-temporary user profile, invokes `RenderWav`, `RenderAndPlay`, and
-`StopPlayback`, then verifies that the WAV is non-silent.
+It starts private headless LibreOffice instances to verify both the `.xlsx`
+user-script path and the `.ods` embedded-macro path (`RenderWav`, `ExportMod`,
+`RenderAndPlay`, and `StopPlayback`), checking that rendered WAVs are non-silent
+and exported `.mod` files parse cleanly.
 
 ### Comparing against pt2-clone
 
@@ -190,15 +219,16 @@ frame offset; the printed `drift ppm` is the measured clock difference.
 
 ```text
 spreadtracker/
-  model.py    # MOD parser, period tables, Song data model
+  model.py    # MOD parser, serializer, period tables, Song data model
   render.py   # shared WAV renderer
-  calc.py     # Calc/UNO worksheet reader and macro logic
+  calc.py     # Calc/UNO worksheet reader, WAV render, and MOD export
+  ods.py      # pure-stdlib .ods generator and reader
   audio.py    # optional cross-platform playback
 vba/          # Excel macro source
 calc/         # Calc macro entry points
-tools/        # workbook builder, verifiers, pt2-clone render comparison
+tools/        # workbook builder, MOD exporter, verifiers, pt2-clone comparison
 tests/fixtures/pt2/  # committed mono pt2-clone reference WAVs
-workbook/     # generated .xlsx
+workbook/     # generated .xlsx and .ods workbooks
 ```
 
 Both frontends read the same worksheet layout and feed the same Python-style
@@ -209,8 +239,7 @@ the Calc path uses the shared Python renderer.
 
 - Render the remaining `E` subcommands (`E0x`, `E3x`, `E6x`, `E8x`, `EFx`).
 - Add per-channel volume/tempo automation and stereo panning.
-- Reduce the remaining fidelity gap to OpenMPT (finetune precision, filtering, and mixer edge cases).
+- Reduce the remaining fidelity gap to PT2 (sample-only mid-note swaps, multi-tick `E9x`).
 - Add an in-workbook editor mode: edit a selected pattern, then re-render.
-- Add a native `.ods` workbook generator for Calc.
-- Optional: write `.mod`/`.xm`/`.it` files from worksheet data.
+- Optional: write `.xm`/`.it` files from worksheet data.
 - Optional: let Excel call the shared Python renderer instead of duplicating it in VBA.

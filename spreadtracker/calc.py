@@ -16,6 +16,7 @@ from urllib.parse import unquote, urlparse
 from .audio import play_wav, stop_playback as _stop_playback
 from .model import (
     CHANNEL_COUNT,
+    DEFAULT_MOD,
     DEFAULT_WAV,
     INSTRUMENT_FIRST_ROW,
     ORDER_FIRST_ROW,
@@ -23,9 +24,12 @@ from .model import (
     PATTERN_FIRST_DATA_ROW,
     PATTERN_ROWS,
     Instrument,
+    Module,
     RenderSettings,
     Song,
     parse_cell,
+    song_to_module,
+    write_mod,
 )
 from .render import render_song
 
@@ -65,6 +69,13 @@ def _set_status(doc, text: str) -> None:
         pass
 
 
+def _url_to_path(url: str) -> Path:
+    path = unquote(urlparse(url).path)
+    if os.name == "nt" and path.startswith("/"):
+        path = path[1:]
+    return Path(path)
+
+
 def _document_directory(doc) -> Path:
     url = ""
     try:
@@ -73,10 +84,7 @@ def _document_directory(doc) -> Path:
         pass
 
     if url.startswith("file:"):
-        path = unquote(urlparse(url).path)
-        if os.name == "nt" and path.startswith("/"):
-            path = path[1:]
-        parent = Path(path).parent
+        parent = _url_to_path(url).parent
         if str(parent):
             return parent
     return Path.cwd()
@@ -178,6 +186,59 @@ def load_song(doc) -> Song:
         sample_data=read_sample_data(doc),
         settings=settings,
     )
+
+
+def load_module(doc) -> Module:
+    """Build a serializable ``Module`` from the open Calc/Excel document."""
+    song_sheet = _sheet(doc, "Song")
+    settings = read_settings(doc)
+    order = read_order(doc)
+    title = _cell_string(song_sheet, 1, 3) or "untitled"
+    signature = _cell_string(song_sheet, 1, 4).strip()
+    restart_text = _cell_string(song_sheet, 1, 12).strip()
+    restart_num = _cell_number(song_sheet, 1, 12)
+    restart = int(restart_num) if (restart_text or restart_num) else 127
+    declared_patterns = int(_cell_number(song_sheet, 1, 13))
+    pattern_count = (
+        max(declared_patterns, max(order, default=0) + 1)
+        if order
+        else max(declared_patterns, 1)
+    )
+
+    song = Song(
+        title=title,
+        order=order,
+        patterns=[read_pattern(doc, index) for index in range(pattern_count)],
+        instruments=read_instruments(doc),
+        sample_data=read_sample_data(doc),
+        settings=settings,
+    )
+    return song_to_module(song, signature=signature or None, restart=restart)
+
+
+def resolve_mod_path(doc, out_path: str | Path | None = None) -> Path:
+    if out_path is not None and str(out_path).strip():
+        path = Path(str(out_path).strip())
+        if not path.is_absolute():
+            path = _document_directory(doc) / path
+        return path
+
+    url = ""
+    try:
+        url = str(doc.getURL() or "")
+    except Exception:
+        pass
+    if url.startswith("file:"):
+        return _url_to_path(url).with_suffix(".mod")
+    return _document_directory(doc) / DEFAULT_MOD
+
+
+def export_mod(doc, out_path: str | Path | None = None) -> str:
+    """Export the open workbook back to a classic 4-channel ``.mod`` file."""
+    module = load_module(doc)
+    target = write_mod(module, resolve_mod_path(doc, out_path))
+    _set_status(doc, f"Exported MOD: {target}")
+    return str(target)
 
 
 def render_wav(doc, out_path: str | Path | None = None) -> str:
