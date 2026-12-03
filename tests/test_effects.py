@@ -16,6 +16,7 @@ from spreadtracker.render import (
     pt_period,
     pt_porta_period,
     render_song,
+    set_tone_porta,
     wave_value,
 )
 
@@ -139,6 +140,10 @@ def row_slice(
     return frames[start + start_offset : min(end, stop)]
 
 
+def zero_crossings(segment: list[float]) -> int:
+    return sum(1 for a, b in zip(segment, segment[1:]) if (a <= 0 < b) or (b <= 0 < a))
+
+
 # Four 256-byte chunks with distinct signed levels (+20, +100, -56, -116).
 OFFSET_TEST_SAMPLE = bytes(
     [0, 0] + [20] * 254 + [100] * 256 + [200] * 256 + [140] * 256
@@ -188,7 +193,14 @@ class EffectTests(unittest.TestCase):
         self.assertLess(first_sound, 1800)
 
     def test_tone_portamento_moves_period_gradually(self) -> None:
-        voice = Voice(active=True, period=400.0, target_period=300.0, port_speed=8)
+        voice = Voice(
+            active=True,
+            period=400.0,
+            target_period=300.0,
+            port_speed=8,
+            port_active=True,
+            port_dir=1,
+        )
         advance_voice_tick(voice)
         self.assertEqual(voice.period, 392.0)
         for _ in range(9):
@@ -197,6 +209,97 @@ class EffectTests(unittest.TestCase):
         for _ in range(10):
             advance_voice_tick(voice)
         self.assertEqual(voice.period, 300.0)
+        self.assertEqual(voice.target_period, 0.0)
+
+    def test_tone_portamento_stops_on_rows_without_3xx_or_5xx(self) -> None:
+        idle_voice = Voice(
+            active=True,
+            period=400.0,
+            target_period=300.0,
+            port_speed=8,
+            port_active=False,
+            port_dir=1,
+        )
+        advance_voice_tick(idle_voice)
+        self.assertEqual(idle_voice.period, 400.0)
+        self.assertEqual(idle_voice.target_period, 300.0)
+        self.assertEqual(idle_voice.port_speed, 8)
+
+        wave_sample = bytes(([80] * 8 + [176] * 8) * 4)
+        paused_rows = empty_rows(5)
+        paused_rows[0][0] = Cell(period=428, sample=1)
+        paused_rows[1][0] = Cell(period=214, effect=0x03, param=0x08)
+        paused_rows[3][0] = Cell(effect=0x02, param=0x08)
+
+        continued_rows = empty_rows(5)
+        continued_rows[0][0] = Cell(period=428, sample=1)
+        continued_rows[1][0] = Cell(period=214, effect=0x03, param=0x08)
+        continued_rows[2][0] = Cell(effect=0x03, param=0x00)
+        continued_rows[3][0] = Cell(effect=0x03, param=0x00)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            paused_frames, paused_log = render_frames_with_rows(
+                make_song(paused_rows, sample_data=wave_sample),
+                Path(temp_dir) / "porta-paused.wav",
+            )
+            continued_frames, continued_log = render_frames_with_rows(
+                make_song(continued_rows, sample_data=wave_sample),
+                Path(temp_dir) / "porta-continued.wav",
+            )
+
+        paused_row2 = zero_crossings(row_slice(paused_frames, paused_log, 2, 60))
+        paused_row3 = zero_crossings(row_slice(paused_frames, paused_log, 3, 60))
+        continued_row2 = zero_crossings(row_slice(continued_frames, continued_log, 2, 60))
+        self.assertLess(paused_row2, continued_row2)
+        self.assertLess(paused_row3, paused_row2)
+
+    def test_set_tone_porta_clears_target_on_equal_or_arrival_and_stores_direction(self) -> None:
+        voice = Voice(active=True, period=428.0, port_speed=8, port_active=True)
+        set_tone_porta(voice, 428)
+        self.assertEqual(voice.target_period, 0.0)
+
+        set_tone_porta(voice, 214)
+        self.assertEqual(voice.target_period, 214.0)
+        self.assertEqual(voice.port_dir, 1)
+
+        set_tone_porta(voice, 856)
+        self.assertEqual(voice.target_period, 856.0)
+        self.assertEqual(voice.port_dir, 0)
+
+        # Once target_period is reached, target_period clears so a subsequent
+        # 2xx slide + 300/5xx row cannot pull period back to the old target.
+        voice.period = 420.0
+        set_tone_porta(voice, 428)
+        advance_voice_tick(voice)
+        self.assertEqual(voice.period, 428.0)
+        self.assertEqual(voice.target_period, 0.0)
+        voice.port_active = False
+        voice.port_down = 8
+        advance_voice_tick(voice)
+        self.assertEqual(voice.period, 436.0)
+        voice.port_down = 0
+        voice.port_active = True
+        advance_voice_tick(voice)
+        self.assertEqual(voice.period, 436.0)
+
+        # An ordinary note trigger does not erase an unfinished target_period.
+        wave_sample = bytes(([80] * 8 + [176] * 8) * 4)
+        rows = empty_rows(5)
+        rows[0][0] = Cell(period=428, sample=1)
+        rows[1][0] = Cell(period=214, effect=0x03, param=0x08)
+        rows[2][0] = Cell(period=508, sample=1)
+        rows[3][0] = Cell(effect=0x03, param=0x00)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            frames, row_log = render_frames_with_rows(
+                make_song(rows, sample_data=wave_sample),
+                Path(temp_dir) / "porta-preserved-target.wav",
+            )
+
+        self.assertGreater(
+            zero_crossings(row_slice(frames, row_log, 3, 60)),
+            zero_crossings(row_slice(frames, row_log, 2, 60)),
+        )
 
     def test_vibrato_phase_and_waveforms(self) -> None:
         voice = Voice(

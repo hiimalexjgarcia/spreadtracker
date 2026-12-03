@@ -76,6 +76,8 @@ Private vSlideDown(0 To CHANNEL_COUNT - 1) As Long
 Private vPortUp(0 To CHANNEL_COUNT - 1) As Long
 Private vPortDown(0 To CHANNEL_COUNT - 1) As Long
 Private vPortSpeed(0 To CHANNEL_COUNT - 1) As Long
+Private vPortActive(0 To CHANNEL_COUNT - 1) As Boolean
+Private vPortDir(0 To CHANNEL_COUNT - 1) As Long
 Private vVibSpeed(0 To CHANNEL_COUNT - 1) As Long
 Private vVibDepth(0 To CHANNEL_COUNT - 1) As Long
 Private vVibActive(0 To CHANNEL_COUNT - 1) As Boolean
@@ -96,7 +98,6 @@ Private vPlayEnd(0 To CHANNEL_COUNT - 1) As Long ' end byte of active DMA block
 ' old current block playing until the delayed retrigger on tick x.
 Private vPendingData(0 To CHANNEL_COUNT - 1) As Variant
 Private vPendingPeriod(0 To CHANNEL_COUNT - 1) As Double
-Private vPendingTarget(0 To CHANNEL_COUNT - 1) As Double
 Private vPendingLoop(0 To CHANNEL_COUNT - 1) As Boolean
 Private vPendingRepStart(0 To CHANNEL_COUNT - 1) As Long
 Private vPendingRepEnd(0 To CHANNEL_COUNT - 1) As Long
@@ -206,7 +207,6 @@ Public Function RenderSongToWav() As String
                             vNextRepEnd(ch) = vRepEnd(ch)
                             vLoopSwapPending(ch) = False
                             If vPendingPeriod(ch) > 0# Then vPeriod(ch) = vPendingPeriod(ch)
-                            If vPendingTarget(ch) > 0# Then vTarget(ch) = vPendingTarget(ch)
                             vActive(ch) = HasSampleData(vData(ch))
                             vPos(ch) = CDbl(vPendingStart(ch))
                             If vActive(ch) Then
@@ -220,7 +220,6 @@ Public Function RenderSongToWav() As String
                             vDelayTick(ch) = -1
                             vPendingData(ch) = Empty
                             vPendingPeriod(ch) = 0#
-                            vPendingTarget(ch) = 0#
                             vPendingStart(ch) = 0
                             vPendingLength(ch) = 0
                             GoTo NextTickChannel
@@ -298,6 +297,8 @@ Private Sub InitMixer()
         vPortUp(ch) = 0
         vPortDown(ch) = 0
         vPortSpeed(ch) = 0
+        vPortActive(ch) = False
+        vPortDir(ch) = 0
         vVibSpeed(ch) = 0
         vVibDepth(ch) = 0
         vVibActive(ch) = False
@@ -316,7 +317,6 @@ Private Sub InitMixer()
         vPlayEnd(ch) = 0
         vPendingData(ch) = Empty
         vPendingPeriod(ch) = 0#
-        vPendingTarget(ch) = 0#
         vPendingLoop(ch) = False
         vPendingRepStart(ch) = 0
         vPendingRepEnd(ch) = 0
@@ -419,10 +419,21 @@ Private Sub ApplySampleOffset(ByVal ch As Long, ByVal param As Long)
     End If
 End Sub
 
+Private Sub SetTonePorta(ByVal ch As Long, ByVal rawPeriod As Long, ByVal finetune As Long)
+    Dim target As Double
+    target = PortaPeriodForNote(rawPeriod, finetune)
+    vTarget(ch) = target
+    vPortDir(ch) = 0
+    If vPeriod(ch) = target Then
+        vTarget(ch) = 0#
+    ElseIf vPeriod(ch) > target Then
+        vPortDir(ch) = 1
+    End If
+End Sub
+
 Private Sub TriggerVoice(ByVal ch As Long, ByVal rawPeriod As Long, ByVal noteFine As Long, ByVal effect As Long, ByVal param As Long)
     If effect = 9 Then ApplySampleOffset ch, param
     vPeriod(ch) = PeriodForNote(rawPeriod, noteFine)
-    vTarget(ch) = vPeriod(ch)
     If (vVibWave(ch) And &H4) = 0 Then vVibPos(ch) = 0
     If (vTremWave(ch) And &H4) = 0 Then vTremPos(ch) = 0
     vCutTick(ch) = -1
@@ -470,7 +481,6 @@ Private Sub ProcessRow()
         vDelayTick(ch) = -1
         vPendingData(ch) = Empty
         vPendingPeriod(ch) = 0#
-        vPendingTarget(ch) = 0#
         vPendingStart(ch) = 0
         vPendingLength(ch) = 0
         vNextData(ch) = vData(ch)
@@ -483,6 +493,7 @@ Private Sub ProcessRow()
         ' OpenMPT clears the vibrato/tremolo flags at every row boundary; only
         ' a 4xx/6xx/7xx command on this row turns the oscillator back on. Speed
         ' and depth stay in effect memory, but the LFO must stop otherwise.
+        vPortActive(ch) = (e = 3 Or e = 5)
         vVibActive(ch) = (e = 4 Or e = 6)
         vTremActive(ch) = (e = 7)
 
@@ -546,7 +557,6 @@ Private Sub ProcessRow()
                         vDelayTick(ch) = lo
                         vPendingData(ch) = mSampleCache(cell.Sample)
                         vPendingPeriod(ch) = PeriodForNote(cell.Period, sampleNoteFine)
-                        vPendingTarget(ch) = vPendingPeriod(ch)
                         vPendingLoop(ch) = sampleLoop
                         vPendingRepStart(ch) = sampleRepStart
                         vPendingRepEnd(ch) = sampleRepEnd
@@ -574,7 +584,7 @@ Private Sub ProcessRow()
                     If e = 3 Or e = 5 Then
                         ' Tone portamento sets a target without retriggering
                         ' DMA, resetting LFO phases, or starting an idle voice.
-                        vTarget(ch) = PortaPeriodForNote(cell.Period, sampleNoteFine)
+                        SetTonePorta ch, cell.Period, sampleNoteFine
                         If sampleLoop Then vPlayEnd(ch) = sampleRepEnd Else vPlayEnd(ch) = sampleBytes
                     Else
                         ' PT2's playVoice calls checkMoreEffects (9xx) before
@@ -600,7 +610,6 @@ Private Sub ProcessRow()
                     vDelayTick(ch) = lo
                     vPendingData(ch) = vData(ch)
                     vPendingPeriod(ch) = PeriodForNote(cell.Period, noteFine)
-                    vPendingTarget(ch) = vPendingPeriod(ch)
                     vPendingLoop(ch) = vLoop(ch)
                     vPendingRepStart(ch) = vRepStart(ch)
                     vPendingRepEnd(ch) = vRepEnd(ch)
@@ -609,7 +618,7 @@ Private Sub ProcessRow()
                     vPendingLength(ch) = vSampleLength(ch)
                 End If
             ElseIf e = 3 Or e = 5 Then
-                vTarget(ch) = PortaPeriodForNote(cell.Period, noteFine)
+                SetTonePorta ch, cell.Period, noteFine
             Else
                 TriggerVoice ch, cell.Period, noteFine, e, p
             End If
@@ -905,11 +914,19 @@ Private Sub ApplyTickEffects(ByVal ch As Long)
     If vPortUp(ch) <> 0 Then vPeriod(ch) = MaxDbl(113#, vPeriod(ch) - CDbl(vPortUp(ch)))
     If vPortDown(ch) <> 0 Then vPeriod(ch) = MinDbl(856#, vPeriod(ch) + CDbl(vPortDown(ch)))
 
-    If vPortSpeed(ch) <> 0 And vTarget(ch) <> 0# Then
-        If vPeriod(ch) < vTarget(ch) Then
-            vPeriod(ch) = MinDbl(vTarget(ch), vPeriod(ch) + CDbl(vPortSpeed(ch)))
-        ElseIf vPeriod(ch) > vTarget(ch) Then
-            vPeriod(ch) = MaxDbl(vTarget(ch), vPeriod(ch) - CDbl(vPortSpeed(ch)))
+    If vPortActive(ch) And vPortSpeed(ch) <> 0 And vTarget(ch) > 0# Then
+        If vPortDir(ch) > 0 Then
+            vPeriod(ch) = vPeriod(ch) - CDbl(vPortSpeed(ch))
+            If vPeriod(ch) <= vTarget(ch) Then
+                vPeriod(ch) = vTarget(ch)
+                vTarget(ch) = 0#
+            End If
+        Else
+            vPeriod(ch) = vPeriod(ch) + CDbl(vPortSpeed(ch))
+            If vPeriod(ch) >= vTarget(ch) Then
+                vPeriod(ch) = vTarget(ch)
+                vTarget(ch) = 0#
+            End If
         End If
     End If
 

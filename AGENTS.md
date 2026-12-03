@@ -56,9 +56,12 @@ coverage. Treat them as intentional unless there is clear new evidence:
 - `Dxx` uses BCD row values and wraps values above row 63 to row 0.
 - `Fxx <= 0x1F` sets speed immediately; `Fxx > 0x1F` changes BPM after a
   one-tick delay.
-- `5xx` uses `xx` only for volume slide; portamento speed and target come from
-  prior `3xx`/`5xx` memory. Tick 0 loads the target without a volume slide;
-  later ticks apply both.
+- `3xx`/`5xx` tone portamento runs only on rows carrying `3xx` or `5xx`
+  (`port_active`), stores slide direction (`n_toneportdirec`), clears
+  `target_period` on arrival or when the target equals the current period, and
+  is not cleared by ordinary note triggers. `5xx` uses `xx` only for volume
+  slide; portamento speed and target come from prior `3xx`/`5xx` memory. Tick 0
+  loads the target without a volume slide; later ticks apply both.
 - `9xx` keeps the last non-zero offset as per-channel memory (`900` reuses it),
   mutates the selected sample start/length without retriggering on rows with no
   note, advances the selected start twice on note rows (`playVoice` before and

@@ -153,6 +153,8 @@ class Voice:
     port_up: int = 0
     port_down: int = 0
     port_speed: int = 0
+    port_active: bool = False
+    port_dir: int = 0  # PT2 n_toneportdirec: 0 = period up, 1 = period down
     vib_speed: int = 0
     vib_depth: int = 0
     vib_active: bool = False
@@ -173,7 +175,6 @@ class Voice:
     # the previous sample until tick x. Keep that new state separate.
     pending_data: bytes | None = None
     pending_period: float | None = None
-    pending_target: float | None = None
     pending_looping: bool = False
     pending_loop_start: int = 0
     pending_loop_end: int = 0
@@ -203,11 +204,17 @@ def advance_voice_tick(voice: Voice) -> None:
         voice.period = max(113.0, voice.period - voice.port_up)
     if voice.port_down:
         voice.period = min(856.0, voice.period + voice.port_down)
-    if voice.port_speed and voice.target_period:
-        if voice.period < voice.target_period:
-            voice.period = min(voice.target_period, voice.period + voice.port_speed)
-        elif voice.period > voice.target_period:
-            voice.period = max(voice.target_period, voice.period - voice.port_speed)
+    if voice.port_active and voice.port_speed and voice.target_period > 0.0:
+        if voice.port_dir > 0:
+            voice.period -= voice.port_speed
+            if voice.period <= voice.target_period:
+                voice.period = voice.target_period
+                voice.target_period = 0.0
+        else:
+            voice.period += voice.port_speed
+            if voice.period >= voice.target_period:
+                voice.period = voice.target_period
+                voice.target_period = 0.0
 
     # A row without 4xx/6xx/7xx clears that channel's command, so the phase
     # only advances on rows carrying an active vibrato/tremolo command.
@@ -215,6 +222,17 @@ def advance_voice_tick(voice: Voice) -> None:
         voice.vib_pos = (voice.vib_pos + 4 * voice.vib_speed) % WAVE_PHASE_STEPS
     if voice.trem_active:
         voice.trem_pos = (voice.trem_pos + 4 * voice.trem_speed) % WAVE_PHASE_STEPS
+
+
+def set_tone_porta(voice: Voice, raw_period: int, finetune: int = 0) -> None:
+    """Set PT2's tone-portamento target period and direction."""
+    target = pt_porta_period(raw_period, finetune)
+    voice.target_period = target
+    voice.port_dir = 0
+    if voice.period == target:
+        voice.target_period = 0.0
+    elif voice.period > target:
+        voice.port_dir = 1
 
 
 def apply_sample_offset(voice: Voice, param: int) -> None:
@@ -243,7 +261,6 @@ def _trigger_voice(
     if effect == 0x09:
         apply_sample_offset(voice, param)
     voice.period = pt_period(raw_period, note_finetune)
-    voice.target_period = voice.period
     if not voice.vib_wave & 0x04:
         voice.vib_pos = 0
     if not voice.trem_wave & 0x04:
@@ -444,6 +461,7 @@ def render_song(
             # only a 4xx/6xx/7xx command on this row turns the oscillator back
             # on. Speed/depth remain in effect memory, but the LFO must not
             # keep modulating (or advancing) on rows without a command.
+            voice.port_active = effect in (0x03, 0x05)
             voice.vib_active = effect in (0x04, 0x06)
             voice.trem_active = effect == 0x07
 
@@ -494,7 +512,6 @@ def render_song(
                             voice.delay_tick = down
                             voice.pending_data = sample_data
                             voice.pending_period = pt_period(cell.period, note_finetune)
-                            voice.pending_target = voice.pending_period
                             voice.pending_looping = looping
                             voice.pending_loop_start = loop_start
                             voice.pending_loop_end = loop_end
@@ -520,7 +537,7 @@ def render_song(
                         if effect in (0x03, 0x05):
                             # Tone portamento sets a target without retriggering
                             # DMA, resetting LFO phases, or starting an idle voice.
-                            voice.target_period = pt_porta_period(cell.period, note_finetune)
+                            set_tone_porta(voice, cell.period, note_finetune)
                             voice.play_end = loop_end if looping else len(sample_data)
                         else:
                             # PT2's playVoice calls checkMoreEffects (9xx) before
@@ -548,7 +565,6 @@ def render_song(
                         voice.delay_tick = down
                         voice.pending_data = voice.data
                         voice.pending_period = pt_period(cell.period, note_finetune)
-                        voice.pending_target = voice.pending_period
                         voice.pending_looping = voice.looping
                         voice.pending_loop_start = voice.loop_start
                         voice.pending_loop_end = voice.loop_end
@@ -556,7 +572,7 @@ def render_song(
                         voice.pending_start = voice.sample_start
                         voice.pending_length = voice.sample_length
                 elif effect in (0x03, 0x05):
-                    voice.target_period = pt_porta_period(cell.period, note_finetune)
+                    set_tone_porta(voice, cell.period, note_finetune)
                 else:
                     _trigger_voice(
                         voice, cell.period, note_finetune, effect, param, frames_per_tick
@@ -705,11 +721,6 @@ def render_song(
                         voice.period = (
                             voice.pending_period if voice.pending_period is not None else voice.period
                         )
-                        voice.target_period = (
-                            voice.pending_target
-                            if voice.pending_target is not None
-                            else voice.target_period
-                        )
                         voice.active = voice.data is not None
                         voice.position = float(voice.pending_start)
                         voice.play_end = (
@@ -722,7 +733,6 @@ def render_song(
                         voice.delay_tick = None
                         voice.pending_data = None
                         voice.pending_period = None
-                        voice.pending_target = None
                         voice.pending_start = 0
                         voice.pending_length = 0
                     elif voice.active:
