@@ -43,7 +43,7 @@ as `.xlsm`.
 | `Effects` | Protracker effect code reference and renderer status |
 | `SampleData` | Hidden sheet containing embedded sample bytes as base64 chunks |
 
-A pattern cell looks like `C-4 07 C40`: note, two-digit **decimal** sample
+A pattern cell looks like `C-3 07 C40`: note, two-digit **decimal** sample
 number, and effect code with two hex parameter digits. `--- -- ...` means an
 empty cell.
 

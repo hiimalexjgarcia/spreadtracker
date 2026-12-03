@@ -35,6 +35,7 @@ def make_song(
     patterns: list[list[list[Cell]]] | None = None,
     orders: int = 1,
     sample_data: bytes = SAMPLE_DATA,
+    repeat_start: int = 0,
     repeat_length: int = len(SAMPLE_DATA),
 ) -> Song:
     return Song(
@@ -47,7 +48,7 @@ def make_song(
                 length=len(sample_data),
                 finetune=0,
                 volume=volume,
-                repeat_start=0,
+                repeat_start=repeat_start,
                 repeat_length=repeat_length,
             )
         },
@@ -111,6 +112,37 @@ def render_frames(song: Song, path: Path) -> tuple[int, list[float]]:
         pcm = array("h")
         pcm.frombytes(wav.readframes(frames))
     return frames, [sample / 32768.0 for sample in pcm]
+
+
+def render_frames_with_rows(
+    song: Song, path: Path
+) -> tuple[list[float], list[tuple[int, int, int, int]]]:
+    row_log: list[tuple[int, int, int, int]] = []
+    render_song(song, path, row_log=row_log)
+    with wave.open(str(path), "rb") as wav:
+        frames = wav.getnframes()
+        pcm = array("h")
+        pcm.frombytes(wav.readframes(frames))
+    return [sample / 32768.0 for sample in pcm], row_log
+
+
+def row_slice(
+    frames: list[float],
+    row_log: list[tuple[int, int, int, int]],
+    row_index: int,
+    start_offset: int = 0,
+    end_offset: int | None = None,
+) -> list[float]:
+    start = row_log[row_index][3]
+    end = row_log[row_index + 1][3] if row_index + 1 < len(row_log) else len(frames)
+    stop = start + end_offset if end_offset is not None else end
+    return frames[start + start_offset : min(end, stop)]
+
+
+# Four 256-byte chunks with distinct signed levels (+20, +100, -56, -116).
+OFFSET_TEST_SAMPLE = bytes(
+    [0, 0] + [20] * 254 + [100] * 256 + [200] * 256 + [140] * 256
+)
 
 
 class EffectTests(unittest.TestCase):
@@ -762,6 +794,107 @@ class EffectTests(unittest.TestCase):
             )
 
         self.assertGreater(max(abs(value) for value in frames), 0.1)
+
+    def test_sample_offset_zero_reuses_previous_offset(self) -> None:
+        # PT2 keeps the last non-zero 9xx offset as memory. A 900 command
+        # reuses that offset both with and without an explicit sample number.
+        rows = empty_rows(6)
+        rows[0][0] = Cell(period=856, sample=1, effect=0x09, param=0x01)
+        rows[1][0] = Cell(period=0, sample=1)
+        rows[2][0] = Cell(period=856, sample=0, effect=0x09, param=0x00)
+        rows[4][0] = Cell(period=856, sample=1, effect=0x09, param=0x00)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            frames, row_log = render_frames_with_rows(
+                make_song(
+                    rows, speed=2, sample_data=OFFSET_TEST_SAMPLE, repeat_length=2
+                ),
+                Path(temp_dir) / "offset-memory.wav",
+            )
+
+        for row_index in (0, 2, 4):
+            seg = row_slice(frames, row_log, row_index, 60, 240)
+            self.assertGreater(sum(seg) / len(seg), 0.15)
+
+    def test_sample_offset_double_offset_applies_to_following_no_sample_note(self) -> None:
+        # PT2's playVoice calls sampleOffset before and inside setPeriod, so a
+        # note with 9xx advances the stored start twice for a subsequent
+        # no-sample note.
+        rows = empty_rows(6)
+        rows[0][0] = Cell(period=856, sample=1, effect=0x09, param=0x01)
+        rows[2][0] = Cell(period=856, sample=0)
+        rows[4][0] = Cell(period=856, sample=0, effect=0x09, param=0x00)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            frames, row_log = render_frames_with_rows(
+                make_song(
+                    rows, speed=2, sample_data=OFFSET_TEST_SAMPLE, repeat_length=2
+                ),
+                Path(temp_dir) / "double-offset.wav",
+            )
+
+        row0 = row_slice(frames, row_log, 0, 60, 240)
+        row2 = row_slice(frames, row_log, 2, 60, 240)
+        row4 = row_slice(frames, row_log, 4, 60, 240)
+        self.assertGreater(sum(row0) / len(row0), 0.15)
+        self.assertLess(sum(row2) / len(row2), -0.08)
+        self.assertLess(sum(row4) / len(row4), -0.18)
+
+    def test_sample_offset_without_note_keeps_playing_voice_and_shifts_next_trigger(self) -> None:
+        rows = empty_rows(5)
+        rows[0][0] = Cell(period=856, sample=1)
+        rows[1][0] = Cell(period=0, sample=0, effect=0x09, param=0x02)
+        rows[3][0] = Cell(period=856, sample=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            frames, row_log = render_frames_with_rows(
+                make_song(
+                    rows, speed=2, sample_data=OFFSET_TEST_SAMPLE, repeat_length=2
+                ),
+                Path(temp_dir) / "no-note-offset.wav",
+            )
+
+        row1 = row_slice(frames, row_log, 1, 60, 240)
+        row3 = row_slice(frames, row_log, 3, 60, 240)
+        self.assertGreater(sum(row1) / len(row1), 0.02)
+        self.assertLess(sum(row3) / len(row3), -0.08)
+
+    def test_oversized_sample_offset_clamps_one_shot_and_enters_loop_for_looping(self) -> None:
+        one_shot_rows = empty_rows(4)
+        one_shot_rows[0][0] = Cell(period=856, sample=1, effect=0x09, param=0x05)
+        one_shot_rows[2][0] = Cell(period=856, sample=1)
+
+        looping_rows = empty_rows(2)
+        looping_rows[0][0] = Cell(period=856, sample=1, effect=0x09, param=0x05)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            one_shot_frames, one_shot_log = render_frames_with_rows(
+                make_song(
+                    one_shot_rows,
+                    speed=2,
+                    sample_data=OFFSET_TEST_SAMPLE,
+                    repeat_length=2,
+                ),
+                Path(temp_dir) / "oversized-oneshot.wav",
+            )
+            loop_frames, loop_log = render_frames_with_rows(
+                make_song(
+                    looping_rows,
+                    speed=2,
+                    sample_data=OFFSET_TEST_SAMPLE,
+                    repeat_start=768,
+                    repeat_length=256,
+                ),
+                Path(temp_dir) / "oversized-loop.wav",
+            )
+
+        one_shot_row0 = row_slice(one_shot_frames, one_shot_log, 0)
+        one_shot_row2 = row_slice(one_shot_frames, one_shot_log, 2, 60, 240)
+        self.assertLess(max(abs(value) for value in one_shot_row0), 0.01)
+        self.assertGreater(sum(one_shot_row2) / len(one_shot_row2), 0.02)
+
+        loop_row0 = row_slice(loop_frames, loop_log, 0, 60, 240)
+        self.assertLess(sum(loop_row0) / len(loop_row0), -0.15)
 
     def test_row_log_reports_diagnostic_row_starts(self) -> None:
         rows = empty_rows(2)

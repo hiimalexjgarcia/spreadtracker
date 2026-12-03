@@ -96,7 +96,7 @@ Private Function NoteToPeriod(ByVal note As String) As Long
     Next i
 End Function
 
-' Parses a cell such as "C-4 07 C40" or "--- -- ...".
+' Parses a cell such as "C-3 07 C40" or "--- -- ...".
 Public Function ParseCell(ByVal text As String) As TNote
     Dim result As TNote
     Dim parts() As String

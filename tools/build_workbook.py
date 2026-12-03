@@ -81,7 +81,7 @@ EFFECT_SUB_INFO: tuple[tuple[str, str, str, str], ...] = (
     ("EA", "Fine volume slide up", "Small volume increase.", "Rendered"),
     ("EB", "Fine volume slide down", "Small volume decrease.", "Rendered"),
     ("EC", "Note cut", "Cut the note after X ticks.", "Rendered"),
-    ("ED", "Note delay", "Delay the note by X ticks.", "Parsed only"),
+    ("ED", "Note delay", "Delay the note by X ticks.", "Rendered"),
     ("EE", "Pattern delay", "Repeat the row X times.", "Rendered"),
     ("EF", "Invert loop", "Amiga sample loop inversion.", "Parsed only"),
 )
@@ -248,7 +248,7 @@ def build_song_sheet(wb: Workbook, mod: Module) -> None:
 def build_patterns_sheet(wb: Workbook, mod: Module) -> None:
     ws = wb.create_sheet("Patterns")
     style_title(ws, "A1:F1", f"PATTERNS — {len(mod.patterns)} PATTERNS, 64 ROWS, 4 CHANNELS")
-    ws["A2"] = "Cell format: NOTE SAM EFF  ·  e.g. C-4 07 C40  ·  --- -- ... = empty  ·  sample numbers are decimal."
+    ws["A2"] = "Cell format: NOTE SAM EFF  ·  e.g. C-3 07 C40  ·  --- -- ... = empty  ·  sample numbers are decimal."
     ws["A3"] = "Each pattern block is 66 rows: header, column labels, then rows 00-3F. Effect colours follow the Effects sheet."
     ws["A2"].font = Font(italic=True, color="404040")
     ws["A3"].font = Font(italic=True, color="404040")

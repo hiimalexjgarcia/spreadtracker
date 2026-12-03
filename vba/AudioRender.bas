@@ -88,6 +88,10 @@ Private vTremPos(0 To CHANNEL_COUNT - 1) As Long
 Private vTremWave(0 To CHANNEL_COUNT - 1) As Long ' E7x high-nibble value: waveform + hold bit
 Private vCutTick(0 To CHANNEL_COUNT - 1) As Long
 Private vDelayTick(0 To CHANNEL_COUNT - 1) As Long ' EDx retrigger tick, -1 = none
+Private vSampleOffset(0 To CHANNEL_COUNT - 1) As Long ' 9xx memory, bytes
+Private vSampleStart(0 To CHANNEL_COUNT - 1) As Long ' PT2 n_start byte offset
+Private vSampleLength(0 To CHANNEL_COUNT - 1) As Long ' PT2 n_length * 2 bytes
+Private vPlayEnd(0 To CHANNEL_COUNT - 1) As Long ' end byte of active DMA block
 ' PT2 loads EDx note data and the new loop pointer at tick 0, but leaves the
 ' old current block playing until the delayed retrigger on tick x.
 Private vPendingData(0 To CHANNEL_COUNT - 1) As Variant
@@ -97,6 +101,8 @@ Private vPendingLoop(0 To CHANNEL_COUNT - 1) As Boolean
 Private vPendingRepStart(0 To CHANNEL_COUNT - 1) As Long
 Private vPendingRepEnd(0 To CHANNEL_COUNT - 1) As Long
 Private vPendingFine(0 To CHANNEL_COUNT - 1) As Long
+Private vPendingStart(0 To CHANNEL_COUNT - 1) As Long
+Private vPendingLength(0 To CHANNEL_COUNT - 1) As Long
 ' PT2's setDMA rewrites AUDxLST/AUDxLCH at tick 0 even when EDx delays DMA.
 Private vNextData(0 To CHANNEL_COUNT - 1) As Variant
 Private vNextLoop(0 To CHANNEL_COUNT - 1) As Boolean
@@ -187,12 +193,13 @@ Public Function RenderSongToWav() As String
                             ' EDx: install the note data loaded at tick 0 and
                             ' restart DMA without touching LFO state.
                             vData(ch) = vPendingData(ch)
-                            vLen(ch) = 0
-                            If Len(vData(ch)) > 0 Then vLen(ch) = Len(vData(ch))
+                            vLen(ch) = SampleDataLength(vData(ch))
                             vLoop(ch) = vPendingLoop(ch)
                             vRepStart(ch) = vPendingRepStart(ch)
                             vRepEnd(ch) = vPendingRepEnd(ch)
                             vFine(ch) = vPendingFine(ch)
+                            vSampleStart(ch) = vPendingStart(ch)
+                            vSampleLength(ch) = vPendingLength(ch)
                             vNextData(ch) = vData(ch)
                             vNextLoop(ch) = vLoop(ch)
                             vNextRepStart(ch) = vRepStart(ch)
@@ -200,14 +207,22 @@ Public Function RenderSongToWav() As String
                             vLoopSwapPending(ch) = False
                             If vPendingPeriod(ch) > 0# Then vPeriod(ch) = vPendingPeriod(ch)
                             If vPendingTarget(ch) > 0# Then vTarget(ch) = vPendingTarget(ch)
-                            vActive(ch) = Len(vData(ch)) > 0
-                            vPos(ch) = 0#
+                            vActive(ch) = HasSampleData(vData(ch))
+                            vPos(ch) = CDbl(vPendingStart(ch))
+                            If vActive(ch) Then
+                                vPlayEnd(ch) = vPendingStart(ch) + vPendingLength(ch)
+                                If vPlayEnd(ch) > vLen(ch) Then vPlayEnd(ch) = vLen(ch)
+                            Else
+                                vPlayEnd(ch) = 0
+                            End If
                             vCutTick(ch) = -1
                             vRamp(ch) = CLng(RAMP_TICKS * mFramesPerTick)
                             vDelayTick(ch) = -1
                             vPendingData(ch) = Empty
                             vPendingPeriod(ch) = 0#
                             vPendingTarget(ch) = 0#
+                            vPendingStart(ch) = 0
+                            vPendingLength(ch) = 0
                             GoTo NextTickChannel
                         End If
                     End If
@@ -295,6 +310,10 @@ Private Sub InitMixer()
         vTremWave(ch) = 0
         vCutTick(ch) = -1
         vDelayTick(ch) = -1
+        vSampleOffset(ch) = 0
+        vSampleStart(ch) = 0
+        vSampleLength(ch) = 0
+        vPlayEnd(ch) = 0
         vPendingData(ch) = Empty
         vPendingPeriod(ch) = 0#
         vPendingTarget(ch) = 0#
@@ -302,6 +321,13 @@ Private Sub InitMixer()
         vPendingRepStart(ch) = 0
         vPendingRepEnd(ch) = 0
         vPendingFine(ch) = 0
+        vPendingStart(ch) = 0
+        vPendingLength(ch) = 0
+        vNextData(ch) = Empty
+        vNextLoop(ch) = False
+        vNextRepStart(ch) = 0
+        vNextRepEnd(ch) = 0
+        vLoopSwapPending(ch) = False
         vRamp(ch) = 0
     Next ch
 
@@ -367,6 +393,47 @@ Private Function PortaPeriodForNote(ByVal note As Long, ByVal finetune As Long) 
     PortaPeriodForNote = CDbl(table(i))
 End Function
 
+Private Function HasSampleData(ByRef dataVar As Variant) As Boolean
+    If (VarType(dataVar) And vbArray) <> 0 Then
+        HasSampleData = (UBound(dataVar) >= LBound(dataVar))
+    End If
+End Function
+
+Private Function SampleDataLength(ByRef dataVar As Variant) As Long
+    If (VarType(dataVar) And vbArray) <> 0 Then
+        SampleDataLength = UBound(dataVar) - LBound(dataVar) + 1
+    End If
+End Function
+
+Private Sub ApplySampleOffset(ByVal ch As Long, ByVal param As Long)
+    If param > 0 Then vSampleOffset(ch) = CLng(param) * 256
+    Dim offset As Long
+    offset = vSampleOffset(ch)
+    If offset < vSampleLength(ch) Then
+        vSampleLength(ch) = vSampleLength(ch) - offset
+        vSampleStart(ch) = vSampleStart(ch) + offset
+    Else
+        ' PT2 sets n_length = 1 word (2 bytes) on an oversized offset,
+        ' keeping n_start and the loop pointer intact.
+        vSampleLength(ch) = 2
+    End If
+End Sub
+
+Private Sub TriggerVoice(ByVal ch As Long, ByVal rawPeriod As Long, ByVal noteFine As Long, ByVal effect As Long, ByVal param As Long)
+    If effect = 9 Then ApplySampleOffset ch, param
+    vPeriod(ch) = PeriodForNote(rawPeriod, noteFine)
+    vTarget(ch) = vPeriod(ch)
+    If (vVibWave(ch) And &H4) = 0 Then vVibPos(ch) = 0
+    If (vTremWave(ch) And &H4) = 0 Then vTremPos(ch) = 0
+    vCutTick(ch) = -1
+    vActive(ch) = True
+    vPos(ch) = CDbl(vSampleStart(ch))
+    vPlayEnd(ch) = vSampleStart(ch) + vSampleLength(ch)
+    If vPlayEnd(ch) > vLen(ch) Then vPlayEnd(ch) = vLen(ch)
+    vRamp(ch) = CLng(RAMP_TICKS * mFramesPerTick)
+    If effect = 9 Then ApplySampleOffset ch, param
+End Sub
+
 Private Sub ProcessRow()
     If mOrderPos >= mOrders Then Exit Sub
 
@@ -404,6 +471,8 @@ Private Sub ProcessRow()
         vPendingData(ch) = Empty
         vPendingPeriod(ch) = 0#
         vPendingTarget(ch) = 0#
+        vPendingStart(ch) = 0
+        vPendingLength(ch) = 0
         vNextData(ch) = vData(ch)
         vNextLoop(ch) = vLoop(ch)
         vNextRepStart(ch) = vRepStart(ch)
@@ -424,23 +493,39 @@ Private Sub ProcessRow()
                 mSampleLoaded(cell.Sample) = True
             End If
 
+            Dim sampleBytes As Long
             Dim sampleLoop As Boolean
             Dim sampleRepStart As Long
             Dim sampleRepEnd As Long
             Dim sampleFine As Long
             Dim sampleNoteFine As Long
+            Dim sampleLength As Long
+
+            sampleBytes = SampleDataLength(mSampleCache(cell.Sample))
+            If sampleBytes = 0 Then
+                vActive(ch) = False
+                GoTo NextChannel
+            End If
 
             sampleLoop = inst.RepeatLength > 2
             sampleRepStart = inst.RepeatStart
             If sampleLoop Then
                 sampleRepEnd = inst.RepeatStart + inst.RepeatLength
-                If sampleRepEnd > inst.Bytes Then sampleRepEnd = inst.Bytes
+                If sampleRepEnd > sampleBytes Then sampleRepEnd = sampleBytes
             Else
-                sampleRepEnd = inst.Bytes
+                sampleRepEnd = sampleBytes
             End If
             sampleFine = inst.Finetune And &HF
             sampleNoteFine = sampleFine
             If e = 14 And hi = 5 Then sampleNoteFine = lo
+
+            If sampleLoop And sampleRepStart > 0 Then
+                sampleLength = sampleRepEnd
+            Else
+                sampleLength = sampleBytes
+            End If
+            vSampleStart(ch) = 0
+            vSampleLength(ch) = sampleLength
 
             ' PT2 writes the newly selected sample's volume at tick 0 even
             ' when EDx postpones the sample pointer and period.
@@ -466,6 +551,8 @@ Private Sub ProcessRow()
                         vPendingRepStart(ch) = sampleRepStart
                         vPendingRepEnd(ch) = sampleRepEnd
                         vPendingFine(ch) = sampleFine
+                        vPendingStart(ch) = 0
+                        vPendingLength(ch) = sampleLength
                     End If
                 End If
             Else
@@ -473,7 +560,7 @@ Private Sub ProcessRow()
                 ' even when there is no note. An idle channel stays idle, but
                 ' the selected sample is ready for a later note without one.
                 vData(ch) = mSampleCache(cell.Sample)
-                vLen(ch) = inst.Bytes
+                vLen(ch) = sampleBytes
                 vLoop(ch) = sampleLoop
                 vRepStart(ch) = sampleRepStart
                 vRepEnd(ch) = sampleRepEnd
@@ -488,19 +575,18 @@ Private Sub ProcessRow()
                         ' Tone portamento sets a target without retriggering
                         ' DMA, resetting LFO phases, or starting an idle voice.
                         vTarget(ch) = PortaPeriodForNote(cell.Period, sampleNoteFine)
+                        If sampleLoop Then vPlayEnd(ch) = sampleRepEnd Else vPlayEnd(ch) = sampleBytes
                     Else
-                        vPeriod(ch) = PeriodForNote(cell.Period, sampleNoteFine)
-                        vTarget(ch) = vPeriod(ch)
-                        If (vVibWave(ch) And &H4) = 0 Then vVibPos(ch) = 0
-                        If (vTremWave(ch) And &H4) = 0 Then vTremPos(ch) = 0
-                        vCutTick(ch) = -1
-                        vActive(ch) = True
-                        vPos(ch) = 0#
-                        vRamp(ch) = CLng(RAMP_TICKS * mFramesPerTick)
+                        ' PT2's playVoice calls checkMoreEffects (9xx) before
+                        ' setPeriod, then setPeriod calls checkMoreEffects again.
+                        TriggerVoice ch, cell.Period, sampleNoteFine, e, p
                     End If
+                Else
+                    If sampleLoop Then vPlayEnd(ch) = sampleRepEnd Else vPlayEnd(ch) = sampleBytes
+                    If e = 9 Then ApplySampleOffset ch, p
                 End If
             End If
-        ElseIf cell.Period > 0 And cell.Sample = 0 And Len(vData(ch)) > 0 Then
+        ElseIf cell.Period > 0 And cell.Sample = 0 And HasSampleData(vData(ch)) Then
             ' A note without a sample number still retriggers the selected
             ' sample in PT2, except for tone portamento which only retargets
             ' the slide.
@@ -519,19 +605,18 @@ Private Sub ProcessRow()
                     vPendingRepStart(ch) = vRepStart(ch)
                     vPendingRepEnd(ch) = vRepEnd(ch)
                     vPendingFine(ch) = vFine(ch)
+                    vPendingStart(ch) = vSampleStart(ch)
+                    vPendingLength(ch) = vSampleLength(ch)
                 End If
             ElseIf e = 3 Or e = 5 Then
                 vTarget(ch) = PortaPeriodForNote(cell.Period, noteFine)
             Else
-                vPeriod(ch) = PeriodForNote(cell.Period, noteFine)
-                vTarget(ch) = vPeriod(ch)
-                If (vVibWave(ch) And &H4) = 0 Then vVibPos(ch) = 0
-                If (vTremWave(ch) And &H4) = 0 Then vTremPos(ch) = 0
-                vCutTick(ch) = -1
-                vActive(ch) = True
-                vPos(ch) = 0#
-                vRamp(ch) = CLng(RAMP_TICKS * mFramesPerTick)
+                TriggerVoice ch, cell.Period, noteFine, e, p
             End If
+        ElseIf e = 9 Then
+            ' 9xx without a note updates memory and selected start/length
+            ' without retriggering or jumping the currently playing voice.
+            ApplySampleOffset ch, p
         End If
 
         If e = 0 Then
@@ -580,9 +665,7 @@ Private Sub ProcessRow()
             vSlideDown(ch) = 0
         End If
 
-        If e = 9 Then
-            vPos(ch) = CDbl(p * 256)
-        ElseIf e = 12 Then
+        If e = 12 Then
             vVol(ch) = CSng(p / 64#)
         End If
 
@@ -615,7 +698,6 @@ Private Sub ProcessRow()
         If Not vActive(ch) Then GoTo NextChannel
 
         If e = 14 Then
-            Dim newVol As Double
             Select Case hi
                 Case &H1  ' E1x - fine portamento up
                     vPeriod(ch) = MaxDbl(113#, vPeriod(ch) - lo)
@@ -629,7 +711,13 @@ Private Sub ProcessRow()
                     vTremWave(ch) = lo
                 Case &H9  ' E9x - retrigger sample
                     ' PT2's doRetrg restarts the sample without resetting LFOs.
-                    vPos(ch) = 0#
+                    vPos(ch) = CDbl(vSampleStart(ch))
+                    If HasSampleData(vData(ch)) Then
+                        vPlayEnd(ch) = vSampleStart(ch) + vSampleLength(ch)
+                        If vPlayEnd(ch) > vLen(ch) Then vPlayEnd(ch) = vLen(ch)
+                    Else
+                        vPlayEnd(ch) = 0
+                    End If
                 Case &HA  ' EAx - fine volume slide up by x on tick 0
                     vVol(ch) = CSng(Clamp01(CDbl(vVol(ch)) + CDbl(lo) / 64#))
                 Case &HB  ' EBx - fine volume slide down by x on tick 0
@@ -682,30 +770,48 @@ End Sub
 ' Mixer
 ' ---------------------------------------------------------------------------
 
+Private Function VoiceBoundary(ByVal ch As Long) As Long
+    If vPlayEnd(ch) > 0 Then
+        VoiceBoundary = vPlayEnd(ch)
+    ElseIf vLoop(ch) Then
+        VoiceBoundary = vRepEnd(ch)
+    Else
+        VoiceBoundary = vLen(ch)
+    End If
+End Function
+
 Private Sub ApplyLoopPointer(ByVal ch As Long)
     If Not vActive(ch) Then Exit Sub
-    If Not vLoopSwapPending(ch) Then Exit Sub
-    If (VarType(vNextData(ch)) And vbArray) = 0 Then Exit Sub
+    If Not HasSampleData(vData(ch)) Then Exit Sub
 
     Dim boundary As Double
-    If vLoop(ch) Then
-        boundary = CDbl(vRepEnd(ch))
-    Else
-        boundary = CDbl(vLen(ch))
-    End If
+    boundary = CDbl(VoiceBoundary(ch))
     If vPos(ch) < boundary Then Exit Sub
 
-    vData(ch) = vNextData(ch)
-    vLen(ch) = UBound(vData(ch)) + 1
-    vLoop(ch) = vNextLoop(ch)
-    vRepStart(ch) = vNextRepStart(ch)
-    vRepEnd(ch) = vNextRepEnd(ch)
-    If vLoop(ch) Then
-        vPos(ch) = CDbl(vRepStart(ch))
+    If vLoopSwapPending(ch) And HasSampleData(vNextData(ch)) Then
+        vData(ch) = vNextData(ch)
+        vLen(ch) = SampleDataLength(vData(ch))
+        vLoop(ch) = vNextLoop(ch)
+        vRepStart(ch) = vNextRepStart(ch)
+        vRepEnd(ch) = vNextRepEnd(ch)
+        If vLoop(ch) Then
+            vPlayEnd(ch) = vRepEnd(ch)
+            vPos(ch) = CDbl(vRepStart(ch))
+        Else
+            vPlayEnd(ch) = vLen(ch)
+            vPos(ch) = 0#
+        End If
+        vLoopSwapPending(ch) = False
+    ElseIf vLoop(ch) And vRepEnd(ch) > vRepStart(ch) Then
+        Dim size As Double, over As Double
+        size = CDbl(vRepEnd(ch) - vRepStart(ch))
+        over = vPos(ch) - boundary
+        over = over - Int(over / size) * size
+        vPos(ch) = CDbl(vRepStart(ch)) + over
+        vPlayEnd(ch) = vRepEnd(ch)
     Else
-        vPos(ch) = 0#
+        vActive(ch) = False
     End If
-    vLoopSwapPending(ch) = False
 End Sub
 
 Private Function MixFrame(ByVal tick As Long) As Double
@@ -714,12 +820,14 @@ Private Function MixFrame(ByVal tick As Long) As Double
     Dim period As Double, level As Double, sampleValue As Double
     Dim idx As Long, arpDelta As Long, vibOffset As Double, trem As Double
     Dim frac As Double, vibPhase As Long, tremPhase As Long
+    Dim limit As Long
 
     For ch = 0 To CHANNEL_COUNT - 1
         If vActive(ch) Then
             ' PT2 rewrites the loop pointer at tick 0. When the old current
             ' block ends during a delay, Paula starts looping the new sample.
             ApplyLoopPointer ch
+            If Not vActive(ch) Then GoTo NextVoice
 
             If vCutTick(ch) >= 0 And tick >= vCutTick(ch) Then vVol(ch) = 0!
 
@@ -767,7 +875,9 @@ Private Function MixFrame(ByVal tick As Long) As Double
                 level = Clamp01(level + trem)
             End If
 
-            If vLen(ch) > 0 And Not vLoop(ch) And vPos(ch) >= CDbl(vLen(ch)) Then
+            limit = VoiceBoundary(ch)
+            If vLen(ch) < limit Then limit = vLen(ch)
+            If vLen(ch) > 0 And Not vLoop(ch) And vPos(ch) >= CDbl(limit) Then
                 vActive(ch) = False
                 GoTo NextVoice
             End If
@@ -847,7 +957,7 @@ End Function
 
 Private Function SampleAt(ByVal ch As Long, ByVal index As Long) As Double
     Dim dataBytes As Variant
-    Dim upper As Long, idx As Long, rawByte As Long
+    Dim upper As Long, idx As Long, rawByte As Long, boundary As Long, limit As Long
     dataBytes = vData(ch)
 
     If (VarType(dataBytes) And vbArray) = 0 Then
@@ -856,14 +966,17 @@ Private Function SampleAt(ByVal ch As Long, ByVal index As Long) As Double
     End If
 
     upper = UBound(dataBytes)
+    boundary = VoiceBoundary(ch)
     idx = index
-    If vLoop(ch) And vRepEnd(ch) > vRepStart(ch) And idx >= vRepEnd(ch) Then
+    If vLoop(ch) And vRepEnd(ch) > vRepStart(ch) And idx >= boundary Then
         Dim size As Long
         size = vRepEnd(ch) - vRepStart(ch)
-        idx = vRepStart(ch) + ((idx - vRepStart(ch)) Mod size)
+        idx = vRepStart(ch) + ((idx - boundary) Mod size)
     Else
+        limit = boundary
+        If upper + 1 < limit Then limit = upper + 1
         If idx < 0 Then idx = 0
-        If idx > upper Then idx = upper
+        If idx > limit - 1 Then idx = limit - 1
     End If
 
     If idx >= 0 And idx <= upper Then

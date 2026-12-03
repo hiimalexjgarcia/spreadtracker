@@ -138,7 +138,6 @@ class Voice:
 
     active: bool = False
     data: bytes | None = None
-    length: int = 0
     position: float = 0.0
     period: float = 0.0
     target_period: float = 0.0
@@ -166,6 +165,10 @@ class Voice:
     trem_wave: int = 0  # E7x high-nibble value: waveform bits plus hold bit
     cut_tick: int | None = None
     delay_tick: int | None = None  # EDx - retrigger this voice on this tick
+    sample_offset: int = 0  # 9xx memory: param*256, reused when param is 0
+    sample_start: int = 0  # PT2 n_start byte offset into selected sample
+    sample_length: int = 0  # PT2 n_length * 2 remaining bytes
+    play_end: int = 0  # end byte of active DMA block; 0 falls back to loop_end/len
     # PT2's EDx loads the new note internally at tick 0 but leaves Paula playing
     # the previous sample until tick x. Keep that new state separate.
     pending_data: bytes | None = None
@@ -175,6 +178,8 @@ class Voice:
     pending_loop_start: int = 0
     pending_loop_end: int = 0
     pending_fine_tune: int = 0
+    pending_start: int = 0
+    pending_length: int = 0
     # PT2's setDMA rewrites AUDxLST/AUDxLCH from the channel's *new* note at
     # tick 0 even when EDx holds the DMA retrigger back. Track that pointer
     # separately so the old current block can switch to the delayed sample at
@@ -212,22 +217,75 @@ def advance_voice_tick(voice: Voice) -> None:
         voice.trem_pos = (voice.trem_pos + 4 * voice.trem_speed) % WAVE_PHASE_STEPS
 
 
+def apply_sample_offset(voice: Voice, param: int) -> None:
+    """Apply PT2's sampleOffset() to the channel's selected sample."""
+    if param:
+        voice.sample_offset = param * 256
+    offset = voice.sample_offset
+    if offset < voice.sample_length:
+        voice.sample_length -= offset
+        voice.sample_start += offset
+    else:
+        # PT2 sets n_length = 1 word (2 bytes) on an oversized offset,
+        # keeping n_start and the loop pointer intact.
+        voice.sample_length = 2
+
+
+def _trigger_voice(
+    voice: Voice,
+    raw_period: int,
+    note_finetune: int,
+    effect: int,
+    param: int,
+    frames_per_tick: float,
+) -> None:
+    """Trigger a note on ``voice``, mirroring PT2's playVoice/setPeriod order."""
+    if effect == 0x09:
+        apply_sample_offset(voice, param)
+    voice.period = pt_period(raw_period, note_finetune)
+    voice.target_period = voice.period
+    if not voice.vib_wave & 0x04:
+        voice.vib_pos = 0
+    if not voice.trem_wave & 0x04:
+        voice.trem_pos = 0
+    voice.cut_tick = None
+    voice.active = True
+    voice.position = float(voice.sample_start)
+    voice.play_end = min(voice.sample_start + voice.sample_length, len(voice.data or b""))
+    voice.ramp_frames = int(RAMP_TICKS * frames_per_tick)
+    if effect == 0x09:
+        apply_sample_offset(voice, param)
+
+
+def _voice_boundary(voice: Voice, data: bytes) -> int:
+    if voice.play_end > 0:
+        return voice.play_end
+    return voice.loop_end if voice.looping else len(data)
+
+
 def apply_loop_pointer(voice: Voice) -> None:
     """Apply PT2's tick-0 AUDxLST/AUDxLCH write when the current block ends."""
-    if not voice.active or voice.next_data is None or voice.next_data is voice.data:
+    if not voice.active or voice.data is None:
         return
 
-    boundary = voice.loop_end if voice.looping else len(voice.data or b"")
+    boundary = _voice_boundary(voice, voice.data)
     if voice.position < boundary:
         return
 
-    voice.data = voice.next_data
-    voice.length = len(voice.data)
-    voice.looping = voice.next_looping
-    voice.loop_start = voice.next_loop_start
-    voice.loop_end = voice.next_loop_end
-    voice.position = float(voice.loop_start) if voice.looping else 0.0
-    voice.next_data = voice.data
+    if voice.next_data is not None and voice.next_data is not voice.data:
+        voice.data = voice.next_data
+        voice.looping = voice.next_looping
+        voice.loop_start = voice.next_loop_start
+        voice.loop_end = voice.next_loop_end
+        voice.play_end = voice.loop_end if voice.looping else len(voice.data)
+        voice.position = float(voice.loop_start) if voice.looping else 0.0
+        voice.next_data = voice.data
+    elif voice.looping and voice.loop_end > voice.loop_start:
+        size = voice.loop_end - voice.loop_start
+        voice.position = float(voice.loop_start) + ((voice.position - boundary) % size)
+        voice.play_end = voice.loop_end
+    else:
+        voice.active = False
 
 
 def effective_period(voice: Voice, tick: int) -> float:
@@ -251,11 +309,13 @@ def effective_period(voice: Voice, tick: int) -> float:
 
 
 def _sample_value(data: bytes, index: int, voice: Voice) -> float:
-    if voice.looping and voice.loop_end > voice.loop_start and index >= voice.loop_end:
+    boundary = _voice_boundary(voice, data)
+    if voice.looping and voice.loop_end > voice.loop_start and index >= boundary:
         size = voice.loop_end - voice.loop_start
-        index = voice.loop_start + ((index - voice.loop_start) % size)
+        index = voice.loop_start + ((index - boundary) % size)
     else:
-        index = max(0, min(index, len(data) - 1))
+        limit = min(boundary, len(data))
+        index = max(0, min(index, limit - 1))
     return _signed_sample(data[index]) if 0 <= index < len(data) else 0.0
 
 
@@ -265,8 +325,9 @@ def _voice_sample(voice: Voice) -> float:
         voice.active = False
         return 0.0
 
+    boundary = _voice_boundary(voice, data)
     index = int(voice.position)
-    if not voice.looping and voice.position >= len(data):
+    if not voice.looping and voice.position >= min(boundary, len(data)):
         voice.active = False
         return 0.0
 
@@ -370,6 +431,8 @@ def render_song(
             voice.delay_tick = None
             voice.pending_data = None
             voice.pending_period = None
+            voice.pending_start = 0
+            voice.pending_length = 0
             # setDMA refreshes every channel's loop pointer from its selected
             # sample at each row boundary, even if this row has no note.
             voice.next_data = voice.data
@@ -411,6 +474,10 @@ def render_song(
                 if effect == 0x0E and up == 0x05:
                     note_finetune = down & 0x0F
 
+                sample_length = loop_end if (looping and loop_start > 0) else len(sample_data)
+                voice.sample_start = 0
+                voice.sample_length = sample_length
+
                 # setDMA writes the loop pointer from the selected sample at
                 # tick 0 for EDx, but noteDelay does not restart DMA until x.
                 # The old current block therefore switches to this sample at
@@ -432,13 +499,14 @@ def render_song(
                             voice.pending_loop_start = loop_start
                             voice.pending_loop_end = loop_end
                             voice.pending_fine_tune = fine_tune
+                            voice.pending_start = 0
+                            voice.pending_length = sample_length
                 else:
                     # PT2 loads the sample pointer, loop and finetune from the
                     # cell even when there is no note. An idle channel stays
                     # idle, but the selected sample is ready for a later note
                     # with no sample number.
                     voice.data = sample_data
-                    voice.length = len(sample_data)
                     voice.looping = looping
                     voice.loop_start = loop_start
                     voice.loop_end = loop_end
@@ -453,17 +521,17 @@ def render_song(
                             # Tone portamento sets a target without retriggering
                             # DMA, resetting LFO phases, or starting an idle voice.
                             voice.target_period = pt_porta_period(cell.period, note_finetune)
+                            voice.play_end = loop_end if looping else len(sample_data)
                         else:
-                            voice.period = pt_period(cell.period, note_finetune)
-                            voice.target_period = voice.period
-                            if not voice.vib_wave & 0x04:
-                                voice.vib_pos = 0
-                            if not voice.trem_wave & 0x04:
-                                voice.trem_pos = 0
-                            voice.cut_tick = None
-                            voice.active = True
-                            voice.position = 0.0
-                            voice.ramp_frames = int(RAMP_TICKS * frames_per_tick)
+                            # PT2's playVoice calls checkMoreEffects (9xx) before
+                            # setPeriod, then setPeriod calls checkMoreEffects again.
+                            _trigger_voice(
+                                voice, cell.period, note_finetune, effect, param, frames_per_tick
+                            )
+                    else:
+                        voice.play_end = loop_end if looping else len(sample_data)
+                        if effect == 0x09:
+                            apply_sample_offset(voice, param)
             elif cell.period > 0 and voice.data is not None:
                 # A note without a sample number still retriggers the selected
                 # sample in PT2, except for tone portamento which only retargets
@@ -485,19 +553,18 @@ def render_song(
                         voice.pending_loop_start = voice.loop_start
                         voice.pending_loop_end = voice.loop_end
                         voice.pending_fine_tune = voice.fine_tune
+                        voice.pending_start = voice.sample_start
+                        voice.pending_length = voice.sample_length
                 elif effect in (0x03, 0x05):
                     voice.target_period = pt_porta_period(cell.period, note_finetune)
                 else:
-                    voice.period = pt_period(cell.period, note_finetune)
-                    voice.target_period = voice.period
-                    if not voice.vib_wave & 0x04:
-                        voice.vib_pos = 0
-                    if not voice.trem_wave & 0x04:
-                        voice.trem_pos = 0
-                    voice.cut_tick = None
-                    voice.active = True
-                    voice.position = 0.0
-                    voice.ramp_frames = int(RAMP_TICKS * frames_per_tick)
+                    _trigger_voice(
+                        voice, cell.period, note_finetune, effect, param, frames_per_tick
+                    )
+            elif effect == 0x09:
+                # 9xx without a note updates memory and selected start/length
+                # without retriggering or jumping the currently playing voice.
+                apply_sample_offset(voice, param)
 
             # Row-trigger effects. Zero nibbles mean "hold" for vibrato/tremolo
             # parameters, but clear arpeggio and slides in classic Protracker.
@@ -527,9 +594,7 @@ def render_song(
                     voice.slide_up, voice.slide_down = 0, down
             else:
                 voice.slide_up, voice.slide_down = 0, 0
-            if effect == 0x09:
-                voice.position = float(param * 256)
-            elif effect == 0x0C:
+            if effect == 0x0C:
                 voice.volume = min(1.0, param / 64.0)
 
             # Global effects must run even when this channel is silent.
@@ -566,7 +631,12 @@ def render_song(
                     voice.trem_wave = down
                 elif up == 0x09:  # E9x - retrigger sample
                     # PT2's doRetrg restarts the sample without resetting LFOs.
-                    voice.position = 0.0
+                    voice.position = float(voice.sample_start)
+                    voice.play_end = (
+                        min(voice.sample_start + voice.sample_length, len(voice.data))
+                        if voice.data
+                        else 0
+                    )
                 elif up == 0x0A:  # EAx - fine volume slide up by x on tick 0
                     voice.volume = min(1.0, voice.volume + down / 64.0)
                 elif up == 0x0B:  # EBx - fine volume slide down by x on tick 0
@@ -622,11 +692,12 @@ def render_song(
                         # was loaded at tick 0. The old sample keeps playing
                         # until now, and the LFO phases are left untouched.
                         voice.data = voice.pending_data
-                        voice.length = len(voice.data) if voice.data else 0
                         voice.looping = voice.pending_looping
                         voice.loop_start = voice.pending_loop_start
                         voice.loop_end = voice.pending_loop_end
                         voice.fine_tune = voice.pending_fine_tune
+                        voice.sample_start = voice.pending_start
+                        voice.sample_length = voice.pending_length
                         voice.next_data = voice.data
                         voice.next_looping = voice.looping
                         voice.next_loop_start = voice.loop_start
@@ -640,13 +711,20 @@ def render_song(
                             else voice.target_period
                         )
                         voice.active = voice.data is not None
-                        voice.position = 0.0
+                        voice.position = float(voice.pending_start)
+                        voice.play_end = (
+                            min(voice.pending_start + voice.pending_length, len(voice.data))
+                            if voice.data
+                            else 0
+                        )
                         voice.cut_tick = None
                         voice.ramp_frames = int(RAMP_TICKS * frames_per_tick)
                         voice.delay_tick = None
                         voice.pending_data = None
                         voice.pending_period = None
                         voice.pending_target = None
+                        voice.pending_start = 0
+                        voice.pending_length = 0
                     elif voice.active:
                         advance_voice_tick(voice)
 
@@ -662,6 +740,8 @@ def render_song(
             # PT2 rewrites the loop pointer at tick 0. If the old current block
             # ends during a delay, Paula starts looping the delayed sample.
             apply_loop_pointer(voice)
+            if not voice.active:
+                continue
 
             period = effective_period(voice, tick)
             if period <= 0:

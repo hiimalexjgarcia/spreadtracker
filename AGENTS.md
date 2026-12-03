@@ -59,6 +59,11 @@ coverage. Treat them as intentional unless there is clear new evidence:
 - `5xx` uses `xx` only for volume slide; portamento speed and target come from
   prior `3xx`/`5xx` memory. Tick 0 loads the target without a volume slide;
   later ticks apply both.
+- `9xx` keeps the last non-zero offset as per-channel memory (`900` reuses it),
+  mutates the selected sample start/length without retriggering on rows with no
+  note, advances the selected start twice on note rows (`playVoice` before and
+  inside `setPeriod`), and clamps oversized offsets to a 2-byte initial block
+  while leaving the sample data and loop pointer intact.
 - MOD repeat lengths of two bytes or fewer are intentionally treated as
   one-shot. Strict PT2 looping of a one-word Paula block is a known gap; it
   lowers the `gslinger.mod` correlation and should not be "fixed" casually.
