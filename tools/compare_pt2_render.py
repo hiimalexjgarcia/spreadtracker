@@ -6,9 +6,10 @@ pt2-clone checkout with ``--pt2-src``. Regeneration copies the checkout into a
 work directory, adds a small headless ``PT2_RENDER_OUT`` hook to that copy,
 builds it, and renders every fixture through pt2-clone's own MOD2WAV renderer.
 
-The pt2-clone renderer uses a fixed-point BPM table and drifts slowly against a
-constant-rate renderer. The tool therefore estimates that drift from anchor
-windows and compares each pattern row at its locally aligned frame offset.
+The pt2-clone renderer accumulates each tick's fractional sample count. Even
+with the same CIA tempo there is sub-frame drift, so the tool estimates it from
+anchor windows and compares each pattern row at its locally aligned frame
+offset.
 
 Usage::
 

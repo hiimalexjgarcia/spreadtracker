@@ -15,6 +15,7 @@ from spreadtracker.render import (
     effective_period,
     pt_period,
     pt_porta_period,
+    pt_tick_frames,
     render_song,
     set_tone_porta,
     wave_value,
@@ -163,6 +164,21 @@ class EffectTests(unittest.TestCase):
 
         self.assertAlmostEqual(fast_frames / slow_frames, 15 / 6, delta=0.05)
 
+    def test_pt_tick_uses_truncated_cia_period(self) -> None:
+        # PT2 computes 1773447 // BPM and adds one CIA period for the timer
+        # underflow. At 125 BPM that is 49.9985 Hz, not 50 Hz; matching the
+        # truncation keeps long renders from drifting ~30 ppm against PT2.
+        hz_125 = 22050.0 / pt_tick_frames(22050, 125.0)
+        self.assertAlmostEqual(hz_125, 49.9985, places=4)
+        self.assertLess(hz_125, 50.0)
+        # The CIA period is quantized by BPM, so 126 BPM is not exactly
+        # 125 * (126 / 125) either.
+        self.assertNotAlmostEqual(
+            pt_tick_frames(22050, 126.0) / pt_tick_frames(22050, 125.0),
+            125.0 / 126.0,
+            places=6,
+        )
+
     def test_fxx_tempo_changes_tick_length(self) -> None:
         slow = empty_rows()
         slow[0][0] = Cell(effect=0x0F, param=0x20)  # 32 BPM
@@ -178,7 +194,7 @@ class EffectTests(unittest.TestCase):
     def test_fxx_tempo_change_is_delayed_by_one_tick(self) -> None:
         # PT writes the CIA timer from F40 during tick 0, but the new tick
         # length starts only on tick 1. The first row therefore keeps the old
-        # 160-frame tick before switching to 312.5-frame ticks.
+        # ~160-frame tick before switching to ~312-frame ticks at 8 kHz.
         rows = empty_rows(2)
         rows[0][0] = Cell(effect=0x0F, param=0x40)
         rows[1][0] = NOTE
@@ -811,6 +827,90 @@ class EffectTests(unittest.TestCase):
             max(abs(value) for value in with_selection[row_frames : 2 * row_frames]), 0.1
         )
         self.assertAlmostEqual(max(abs(value) for value in without_selection), 0.0)
+
+    def _row_means(self, frames: list[float], rows: int, speed: int = 7) -> list[float]:
+        row_frames = int(pt_tick_frames(8000, 125.0)) * speed
+        return [
+            sum(frames[i * row_frames : (i + 1) * row_frames]) / row_frames
+            for i in range(rows)
+        ]
+
+    def test_sample_only_swap_waits_for_current_block_to_end(self) -> None:
+        # PT2 loads a new sample number without a note into n_start/n_loopstart
+        # only. setDMA writes it as Paula's next loop pointer, but the current
+        # block keeps playing. musiklinjen.mod (--- 15 A06 over sample 12) and
+        # gslinger.mod (--- 06 C40) rely on this. The 4096-byte first block
+        # lasts about 3.5 rows here, then Paula loops the new sample.
+        rows = empty_rows(7)
+        rows[0][0] = Cell(period=428, sample=1)
+        rows[1][0] = Cell(sample=2)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            _, frames = render_frames(
+                make_two_sample_song(rows, sample_length=4096), Path(temp_dir) / "swap.wav"
+            )
+
+        means = self._row_means(frames, 7)
+        self.assertGreater(means[1], 0.05)
+        self.assertGreater(means[2], 0.05)
+        self.assertLess(means[5], -0.1)
+        self.assertLess(means[6], -0.1)
+
+    def test_sample_only_swap_to_one_shot_goes_silent_after_current_block(self) -> None:
+        # The new loop pointer is a one-shot sample's 2-byte header, which this
+        # renderer treats as "no loop": once the old block ends the channel
+        # stops instead of playing the new sample from its start.
+        rows = empty_rows(7)
+        rows[0][0] = Cell(period=428, sample=1)
+        rows[1][0] = Cell(sample=2)
+        song = make_two_sample_song(rows, sample_length=4096)
+        song.instruments[2] = Instrument(
+            name="negative-one-shot",
+            length=4096,
+            finetune=0,
+            volume=64,
+            repeat_start=0,
+            repeat_length=2,
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            _, frames = render_frames(song, Path(temp_dir) / "swap-one-shot.wav")
+
+        means = self._row_means(frames, 7)
+        self.assertGreater(means[1], 0.05)
+        self.assertAlmostEqual(max(abs(value) for value in frames[-1000:]), 0.0)
+        self.assertTrue(all(abs(value) < 1e-6 for value in means[5:]))
+
+    def test_e9x_retrigger_starts_selected_sample(self) -> None:
+        # doRetrg restarts DMA from n_start, so E9x on a sample-only cell plays
+        # the newly selected sample at once rather than the old current block.
+        rows = empty_rows(3)
+        rows[0][0] = Cell(period=428, sample=1)
+        rows[1][0] = Cell(sample=2, effect=0x0E, param=0x91)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            _, frames = render_frames(
+                make_two_sample_song(rows, sample_length=4096), Path(temp_dir) / "e9x.wav"
+            )
+
+        means = self._row_means(frames, 3)
+        self.assertGreater(means[0], 0.05)
+        self.assertLess(means[1], -0.1)
+
+    def test_note_after_sample_only_swap_uses_selected_sample(self) -> None:
+        rows = empty_rows(3)
+        rows[0][0] = Cell(period=428, sample=1)
+        rows[1][0] = Cell(sample=2)
+        rows[2][0] = Cell(period=428)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            _, frames = render_frames(
+                make_two_sample_song(rows, sample_length=4096), Path(temp_dir) / "note.wav"
+            )
+
+        means = self._row_means(frames, 3)
+        self.assertGreater(means[1], 0.05)
+        self.assertLess(means[2], -0.1)
 
     def test_note_without_sample_number_retriggers_selected_sample(self) -> None:
         implicit = empty_rows(2)

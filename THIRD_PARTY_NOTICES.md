@@ -2,7 +2,9 @@
 
 Spreadtracker's ProTracker 2.3D oscillator and finetuned period tables are
 derived from [8bitbubsy/pt2-clone](https://github.com/8bitbubsy/pt2-clone),
-`src/pt2_tables.c`.
+`src/pt2_tables.c`. The CIA tempo conversion (`1773447 / BPM` plus one period)
+and the PAL clock constants mirror `src/pt2_replayer.c`, `src/pt2_header.h`, and
+`src/pt2_audio.c` from the same project.
 
 That project is distributed under the BSD 3-Clause License:
 

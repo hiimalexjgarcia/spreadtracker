@@ -77,10 +77,15 @@ panning does not affect the rendered WAV.
 Effect timing follows ProTracker 2.3D where practical, using
 [8bitbubsy/pt2-clone](https://github.com/8bitbubsy/pt2-clone) as the reference:
 the 32-entry oscillator table with an 8-bit phase, finetuned period tables, BCD
-`Dxx` rows, the one-tick delay on CIA `Fxx` tempo changes, the `E4x`/`E7x`
+`Dxx` rows, the one-tick delay on CIA `Fxx` tempo changes, the exact CIA tick
+period (`1773447 // BPM` plus one, so 125 BPM is 49.9985 Hz rather than 50 Hz),
+the `E4x`/`E7x`
 phase-hold bits, and `EDx`, which loads the note data and updates the loop
 pointer at tick 0 while the old current block keeps playing until the retrigger
-on tick x; `ED0` therefore has no tick on which to retrigger. The borrowed tables
+on tick x; `ED0` therefore has no tick on which to retrigger. A sample number
+without a note (or with `3xx`/`5xx`) likewise only selects the sample: the
+playing block finishes first, then Paula continues with the new sample's loop.
+The borrowed tables
 are credited in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
@@ -210,10 +215,11 @@ a small headless `PT2_RENDER_OUT` hook to that copy, builds it with CMake,
 renders each MOD, downmixes to mono, and updates the manifest. CMake, a C
 compiler, and SDL2 development headers are needed only for refresh/rebuild.
 
-pt2-clone's fixed-point BPM table drifts slowly against the constant-rate
-renderer, so the raw WAV correlation can be misleading. The tool estimates that
-drift from anchor windows and compares each pattern row at its locally aligned
-frame offset; the printed `drift ppm` is the measured clock difference.
+pt2-clone accumulates each tick's fractional sample count, so the raw WAV
+correlation can be misleading even though the CIA tempo matches. The tool
+estimates the tiny residual drift from anchor windows and compares each pattern
+row at its locally aligned frame offset; the printed `drift ppm` is the measured
+clock difference (under 0.3 ppm with the CIA tick period).
 
 ## Architecture
 
@@ -239,7 +245,7 @@ the Calc path uses the shared Python renderer.
 
 - Render the remaining `E` subcommands (`E0x`, `E3x`, `E6x`, `E8x`, `EFx`).
 - Add per-channel volume/tempo automation and stereo panning.
-- Reduce the remaining fidelity gap to PT2 (sample-only mid-note swaps, multi-tick `E9x`).
+- Reduce the remaining fidelity gap to PT2 (multi-tick `E9x`, one-word loops).
 - Add an in-workbook editor mode: edit a selected pattern, then re-render.
 - Optional: write `.xm`/`.it` files from worksheet data.
 - Optional: let Excel call the shared Python renderer instead of duplicating it in VBA.

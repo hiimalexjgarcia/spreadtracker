@@ -57,6 +57,8 @@ coverage. Treat them as intentional unless there is clear new evidence:
 - `Dxx` uses BCD row values and wraps values above row 63 to row 0.
 - `Fxx <= 0x1F` sets speed immediately; `Fxx > 0x1F` changes BPM after a
   one-tick delay.
+- Tempo uses PT2's truncated CIA period: `hz = CIA_PAL_CLK / (1773447 // BPM +
+  1)`. The `5 / (2 * BPM)` form is 30 ppm fast and drifts against pt2-clone.
 - `3xx`/`5xx` tone portamento runs only on rows carrying `3xx` or `5xx`
   (`port_active`), stores slide direction (`n_toneportdirec`), clears
   `target_period` on arrival or when the target equals the current period, and
@@ -68,6 +70,14 @@ coverage. Treat them as intentional unless there is clear new evidence:
   note, advances the selected start twice on note rows (`playVoice` before and
   inside `setPeriod`), and clamps oversized offsets to a 2-byte initial block
   while leaving the sample data and loop pointer intact.
+- The renderer keeps PT2's *selected* sample (`n_start`/`n_loopstart`,
+  `Voice.sample_*` / `vSel*`) separate from the block Paula is *playing*
+  (`Voice.data`/`loop_*`, `vData`/`vRep*`). A sample number without a note, or
+  with `3xx`/`5xx`, updates only the selected sample, volume, and finetune.
+  setDMA writes the selected loop as the next loop pointer on every row, and
+  the playing block switches to it only when it ends. A one-shot selected
+  sample therefore silences the channel at that point. Note triggers, `E9x`,
+  and `EDx` restart DMA from the selected sample.
 - MOD repeat lengths of two bytes or fewer are intentionally treated as
   one-shot. Strict PT2 looping of a one-word Paula block is a known gap; it
   lowers the `gslinger.mod` correlation and should not be "fixed" casually.
@@ -150,9 +160,11 @@ python tools/compare_pt2_render.py \
 
 `tests/fixtures/pt2/manifest.json` records sample rate, filter model, frame
 counts, SHA-256 digests, and source commit. Keep it in sync with the WAVs.
-Comparisons are row-aligned because pt2-clone's fixed-point BPM table drifts
-against a constant-rate renderer; raw zero-lag correlation is not a useful pass
-criterion.
+Comparisons are row-aligned because pt2-clone's per-tick fractional sample
+accumulation and the 0.2 Hz Paula-clock approximation leave sub-frame drift; raw
+zero-lag correlation is not a useful pass criterion. With the CIA tick period
+the measured drift is under 0.3 ppm, so the reported lag range should stay a
+few frames wide across each fixture.
 
 The live Calc check needs LibreOffice and `python3-uno`, and should use the
 system Python rather than the virtual environment:

@@ -17,6 +17,9 @@ DEFAULT_MOD = "spreadtracker.mod"
 
 PATTERN_ROWS = 64
 CHANNEL_COUNT = 4
+# Paula's PAL color clock used by the renderer's phase increment, expressed for
+# the f = clock / (2 * period) form: 2 * 3546895 Hz. The 0.2 Hz is the usual
+# "7093789.2" approximation and is within 0.03 ppm of the doubled CCK.
 AMIGA_CLOCK = 7093789.2
 
 # Worksheet layout constants. The Excel VBA and Calc macros mirror these.
